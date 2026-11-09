@@ -83,6 +83,11 @@ class EngineNonFinite(ValueError):
     ends one that had started (as "length").  A ValueError, so a stream that has started reports it as an error event."""
 
 
+class IncompleteAnswer(ValueError):
+    """The engine completed reasoning but supplied no answer after one bounded continuation; it is still running.
+    A ValueError the request handlers map to a 502 with code "reasoning_only_completion"."""
+
+
 class SessionRefused(ValueError):
     """Disk sessions: the engine refused or failed a SAVE / RESTORE and is still in step (`SERR <kind> <published>
     <reason>`).  `kind` is the engine's category - invalid (400), storage (507), memory (503), io (500); `published`:

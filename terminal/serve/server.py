@@ -182,6 +182,7 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     GpuBusy,
     HIP_IGPU_ARCHS,
     HOOK_REASON_MAX,
+    IncompleteAnswer,
     ModelBusy,
     PAGE_CSP,
     PARALLEL_MAX,
@@ -422,7 +423,7 @@ def end_leftover_engines(exe: str) -> None:
         print(f"[strata] could not check for engines left by an earlier run: {type(e).__name__}", flush=True)
 
 
-def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
+def combined_embeddings_path(vision_dir: Path, nbytes: int, *, prefer_memory: bool = True) -> Path:
     """#874: where one request's combined image-embeddings file goes.  Every request with images rewrites it (it is
     deleted after the request), which on a disk is steady heavy writing: on Linux it goes to /dev/shm when that has
     room (the engine reads it back at once), on Windows the file is opened short-lived (the cache is not forced out
@@ -430,7 +431,7 @@ def combined_embeddings_path(vision_dir: Path, nbytes: int) -> Path:
     own directory, as before."""
     name = f"req-{uuid.uuid4().hex[:12]}.sve"
     shm = Path("/dev/shm")
-    if os.name != "nt" and shm.is_dir() and os.access(shm, os.W_OK):
+    if prefer_memory and os.name != "nt" and shm.is_dir() and os.access(shm, os.W_OK):
         try:
             if shutil.disk_usage(shm).free > 2 * nbytes + (16 << 20):
                 return shm / f"strata-vision-{os.getpid()}-{name}"
@@ -1233,6 +1234,11 @@ class StrataEngine:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
         if getattr(self, "silent_note", None):          # #481: the server ended it, not the OS or the engine itself
             return self.silent_note
+        proc = self.proc
+        rc = proc.poll() if proc is not None else None
+        if os.name != "nt" and rc in (-signal.SIGINT, -signal.SIGTERM):
+            name = signal.Signals(-rc).name
+            return f"The engine was interrupted by {name}. This exit status does not indicate an out-of-memory kill."
         tail = wide = ""
         try:
             with open(self.log_path, "rb") as f:
@@ -1251,6 +1257,11 @@ class StrataEngine:
             return ("The graphics card reported a fatal error (" + self.last_err[len("fatal GPU error:"):].strip()[:160] + "), so the engine "
                     "ended. The next request starts it again. If this repeats, please report it at github.com/Niko1221/Strata/issues "
                     "with the log.")
+        proc = self.proc
+        rc = proc.poll() if proc is not None else None
+        if os.name != "nt" and rc in (-signal.SIGINT, -signal.SIGTERM):
+            name = signal.Signals(-rc).name
+            return f"The engine was interrupted by {name}. This exit status does not indicate an out-of-memory kill."
         rc = self.exit_code()
         if rc is not None and rc >= 0 and not engine_crashed(rc) and self.last_err:  # its own last words on stdout: they say why
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
@@ -3334,12 +3345,18 @@ class Vision:
     cache_batches = 0   # requests inside batch(): their encoded files stay until they copied them
 
     @staticmethod
-    def work_dir() -> Path:
+    def work_dir(parent: str | None = None) -> Path:
         """#480: the directory for the encoder's files.  The engine reads the embeddings file named in a `GENI` line
         and the encoder the output named in an `ENC <image> <out>` line, both split at spaces, so a space in the path
         (a %TEMP% under a user name with a space) broke every image.  The system temp directory is used while its path
         has no space, then the working directory, then the system drive's root; the plain temp directory is the last
         resort (the encoder's own files are then named relative to it, see `_start`)."""
+        if parent is not None:
+            # An explicit SSD directory must not silently fall back to a RAM-backed /tmp.
+            parent = Path(parent).resolve()
+            if " " in str(parent):
+                raise ValueError("vision.work_dir must have no spaces (the engine's image protocol splits at spaces)")
+            return Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
         for parent in (None, Path.cwd(), Path(os.environ.get("SystemDrive", "C:") + os.sep)):
             try:
                 d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
@@ -3355,7 +3372,8 @@ class Vision:
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         args = self.reader_args(cfg)
-        self.dir = self.work_dir()
+        self.dir = self.work_dir(cfg["work_dir"]) if cfg.get("work_dir") else self.work_dir()
+        self.memory_efficient = cfg.get("memory_efficient") is True
         self.spawn = (args, log, env)                   # to start it again after an unload
         # AMD: the GPU reader (strata-vision-hip) has the CPU reader (strata-vision, same program, no GPU runtime) to
         # fall back on when it does not start; _start switches to it by itself
@@ -3844,9 +3862,13 @@ class Vision:
                 proc.wait(timeout=10)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        for pipe in (proc.stdin, proc.stdout):
-            if pipe is not None:
-                pipe.close()
+        for pipe in (getattr(proc, "stdin", None), getattr(proc, "stdout", None)):
+            close = getattr(pipe, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, ValueError):
+                    pass
         self.stopped = True
 
     def shutdown(self):
@@ -4707,6 +4729,7 @@ class Service:
         self.reasoning_loop_recovery = False
         self.reasoning_budget_configured = False         # the config named reasoning_budget_tokens (0 included): no family default
         self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
+        self.reasoning_auto_budget_tokens = 0            # opt-in allowance independent of the context window
         self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
         self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
         self.undeclared_tool_calls = "text"               # #4622: config "undeclared_tool_calls": "call" hands a call of an undeclared name to the client
@@ -6229,7 +6252,8 @@ class Service:
                 # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
                 # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
                 # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
-                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
+                combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded),
+                                     prefer_memory=not getattr(self.vision, "memory_efficient", False))
                 self.embeddings.path = combined             # first, so a half-written one is found as well
                 # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
                 # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
@@ -6420,7 +6444,52 @@ class Service:
                      if s["phase"] == "thinking" and s.get("thinking_budget") else f"max {s.get('max_tokens')}")
             print(f"[strata] {s['phase']}: {s['generated']} of {limit} tokens, {rate:.1f} tok/s, "
                   f"{el:.0f} s", flush=True)
+        if getattr(self, "runtime_memory_log", False):
+            self._log_runtime_memory()
         return now
+
+    def _log_runtime_memory(self):
+        """At most once per ten seconds; record paging evidence while decode is stalled."""
+        from serve.runtime_memory import sample_runtime_memory
+        now = time.monotonic()
+        if now - getattr(self, "_memory_log_at", -10.0) < 10.0:
+            return
+        self._memory_log_at = now
+        proc = getattr(self.engine, "proc", None)
+        pid = getattr(proc, "pid", None)
+        if not isinstance(pid, int) or pid <= 0:
+            return
+        sample = sample_runtime_memory(pid)
+        if sample is None:
+            return
+        previous = getattr(self, "_memory_log_previous", None)
+        self._memory_log_previous = sample
+        if previous and previous["pid"] == pid:
+            for key in ("major_faults", "read_bytes"):
+                if key in previous and key in sample:
+                    sample[key + "_delta"] = max(0, sample[key] - previous[key])
+        line = "[strata] runtime memory: " + json.dumps(sample, separators=(",", ":"))
+        print(line, flush=True)
+        # Use the running engine's actual log, not another model's old coder log.
+        path = getattr(self.engine, "log_path", None)
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as f:
+                    f.write(line + "\n")
+            except OSError:
+                pass
+
+    def _reasoning_completion_note(self, message):
+        """Keep a bounded, prompt-free recovery note beside the native DONE records."""
+        note = "[strata] reasoning-only completion: " + message
+        print(note, flush=True)
+        path = getattr(self.engine, "log_path", None)
+        if path:
+            try:
+                with open(path, "a", encoding="utf-8") as output:
+                    output.write(note + "\n")
+            except OSError:
+                pass
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
             declared_only=False, deferred=False) -> Iterator[tuple[str, object]]:
@@ -6498,6 +6567,13 @@ class Service:
         # (the request's or the answer room's) applies to every request: the parser reports the hidden block (`reasoning_now`)
         think_budget = thinking or self.inkling
         budget = self.reasoning_budget(sampling, announce=True) if think_budget else None
+        if think_budget and budget is None and self.reasoning_auto_budget_tokens:
+            from serve.reasoning_policy import auto_reasoning_budget
+            budget = auto_reasoning_budget(self.reasoning_auto_budget_tokens, sampling,
+                                           self.reasoning_budget_tokens, self.effort_default())
+            if budget is not None:
+                print(f"[strata] default thinking allowance: {budget} tokens (reasoning_auto_budget_tokens; "
+                      "an explicit reasoning_budget_tokens takes precedence)", flush=True)
         room_cap = INKLING_ROOM_MIN_CAP if self.inkling else ANSWER_ROOM_MIN_CAP     # Inkling: whatever max_tokens, the answer keeps its share
         if think_budget and not budget and self.answer_room and max_new and max_new >= room_cap:
             # 0.1.45: max_tokens counts the thinking too.  A client that caps the reply at 8192 (the desktop agent's
@@ -6683,6 +6759,10 @@ class Service:
                         st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                                   generated=0, started=time.time(), first_token=None, tool=None, tail="",
                                   max_tokens=max_new, reasoning_recoveries=0, thinking_budget=budget)
+                        if self.reasoning_close_retry:
+                            st["reasoning_answer_retries"] = 0
+                        else:
+                            st.pop("reasoning_answer_retries", None)
                         if par:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
@@ -6777,7 +6857,7 @@ class Service:
                                 for ev in evs:
                                     if self.reasoning_loop_recovery and ev.kind == "reasoning":
                                         reasoning_text += ev.text or ""
-                                    if ev.kind in ("content", "tool_start", "tool_call"):
+                                    if (ev.kind == "content" and (ev.text or "").strip()) or ev.kind in ("tool_start", "tool_call"):
                                         answered = True
                                     yield "event", ev
                                 if evs:
@@ -6908,28 +6988,47 @@ class Service:
                                 prompt = prompt + seg + extra
                                 finish = "length"
                                 continue
-                        if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
-                                and not answered and not wrap and not opens and parser.state == "reasoning"
-                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
-                                and (stops is None or stops.hit is None) and not cancel.is_set()):
-                            # #1053: the model wrote its reasoning and stopped before </think>: the client would get
-                            # an empty answer.  Close the thinking once and let it answer.
+                        retry_suffix = None
+                        if parser.state == "reasoning":
+                            # A held end tag belongs to the model's output already:
+                            # a newline settles it; another think-end would be text.
+                            retry_suffix = ("\n\n" if parser.buf == THINK_END
+                                            else REASONING_CLOSE.replace(THINK_END, self.think_end))
+                        elif parser.state == "content" and not parser.buf.strip():
+                            retry_suffix = "\n" * (2 - (len(tail) - len(tail.rstrip("\n"))))
+                        if (self.reasoning_close_retry and thinking and thinking_n and finish == "stop"
+                                and not answered and not wrap and not opens and retry_suffix is not None
+                                and not any(call is not None for _, call in parser.pending)
+                                and (stops is None or (stops.hit is None and not stops.held.strip()))
+                                and not cancel.is_set()):
+                            if close_retried:
+                                finish = "error"
+                                self._reasoning_completion_note("no answer after one continuation; returning an error "
+                                                                "(reasoning_close_retry v2)")
+                                raise IncompleteAnswer("reasoning-only completion: the model supplied no answer or "
+                                                       "tool call after one continuation; the engine is still loaded")
+                            extra = self.tok.encode(retry_suffix + (force or ""), parse_special=True)
+                            if max_new - n - len(extra) < 1:
+                                finish = "length"       # honor the original cap; no hidden extra generation
+                                break
                             close_retried = True
-                            extra = self.tok.encode(REASONING_CLOSE.replace(THINK_END, self.think_end), parse_special=True)
-                            if max_new - n - len(extra) >= 1:
-                                print("[strata] the reply ended inside its thinking with no answer: closing the "
-                                      "thinking once and continuing (reasoning_close_retry)", flush=True)
-                                for t in extra:
-                                    n += 1
-                                    raw_ids.append(t)
-                                    thinking_n += parser.state in ("reasoning", "rcall")
-                                    evs = cut(parser.feed(detok.push(t)))
-                                    self._note(n, evs, st, rate)
-                                    for ev in evs:
-                                        yield "event", ev
-                                prompt = prompt + seg + extra
-                                finish = "length"
-                                continue
+                            force = None
+                            with self.status_lock:
+                                st["reasoning_answer_retries"] = 1
+                                st["thinking_budget"] = None
+                            self._reasoning_completion_note("continuing once to an answer or tool call "
+                                                            "(reasoning_close_retry v2)")
+                            for t in extra:
+                                n += 1
+                                raw_ids.append(t)
+                                thinking_n += parser.state in ("reasoning", "rcall")
+                                evs = cut(parser.feed(detok.push(t)))
+                                self._note(n, evs, st, rate)
+                                for ev in evs:
+                                    yield "event", ev
+                            prompt = prompt + seg + extra
+                            finish = "length"
+                            continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
                                 and not looped and n < max_new and segments and segments[-1].get("finish") == "hold"
                                 and len(segments) > segments_before):
@@ -7092,6 +7191,7 @@ class Service:
                                 # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
+                                **({"reasoning_answer_retries": int(close_retried)} if self.reasoning_close_retry else {}),
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
                                 "engine_generated": last.get("generated"),
                                 "prompt_ms": last.get("prompt_ms"), "decode_ms": last.get("decode_ms"),
@@ -7231,7 +7331,8 @@ class Service:
             prompt_total = None
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
-                "reasoning_recoveries": recovery_count}
+                "reasoning_recoveries": recovery_count,
+                **({"reasoning_answer_retries": int(close_retried)} if self.reasoning_close_retry else {})}
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
             if finish == "length":
@@ -8515,6 +8616,8 @@ def make_handler(svc: Service):
                     self._images(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except IncompleteAnswer as e:
+                self._json(502, {"error": {"type": "server_error", "code": "reasoning_only_completion", "message": str(e)}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
@@ -9086,6 +9189,8 @@ def make_handler(svc: Service):
                                                                 code="server_error"))
                 except EngineNonFinite as e:                 # #879, twice: not the request's fault
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
+                except IncompleteAnswer as e:
+                    return self._json(502, responses_error_body(str(e), "server_error", code="reasoning_only_completion"))
                 except ValueError as e:                      # the engine's ERR line
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                 return self._json(200, result)
@@ -10305,7 +10410,11 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not isinstance(cfg["inkling_budget_cap"], bool):
             raise SystemExit(f"[strata] config \"inkling_budget_cap\" must be true or false, not {cfg['inkling_budget_cap']!r}")
         svc.inkling_budget_cap = cfg["inkling_budget_cap"]
+
+    svc.runtime_memory_log = cfg.get("runtime_memory_log") is True
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    if svc.reasoning_close_retry:
+        print("[strata] reasoning-only completion recovery enabled (reasoning_close_retry v2)", flush=True)
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
@@ -10449,6 +10558,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if svc.loop_direct_t1 and int((getattr(engine, "info", None) or {}).get("loop_passes") or 0) >= 2:
         print("[strata] loop_direct_t1: non-thinking requests (enable_thinking=false) run stock single-pass "
               "(loop_passes=1) unless overridden", flush=True)
+    if cfg.get("reasoning_auto_budget_tokens") is not None:
+        from serve.reasoning_policy import auto_reasoning_budget
+        try:
+            auto_reasoning_budget(cfg["reasoning_auto_budget_tokens"], {})
+        except ValueError as e:
+            raise SystemExit(f"[strata] config {e}")
+        svc.reasoning_auto_budget_tokens = cfg["reasoning_auto_budget_tokens"]
     if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
         svc.reasoning_budget_configured = True
         try:

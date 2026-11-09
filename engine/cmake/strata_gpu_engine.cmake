@@ -1456,4 +1456,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set(STRATA_CUDA_TESTS ON)
   endif()
 endif()
+
+  # The fork's engine unit tests for the memory-lifecycle headers (header-only; opt-in with STRATA_BUILD_TESTS)
+  if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
+    enable_testing()
+    foreach(_pair IN ITEMS
+        "vision_records_test|tests/core/vision_records_test.cpp"
+        "idle_gpu_shadows_test|tests/core/idle_gpu_shadows_test.cpp"
+        "idle_gpu_ownership_test|tests/core/idle_gpu_ownership_test.cpp"
+        "ram_working_set_test|tests/program/ram_working_set_test.cpp"
+        "resident_readahead_test|tests/core/resident_readahead_test.cpp"
+        "prompt_file_reader_test|tests/core/prompt_file_reader_test.cpp")
+      string(REPLACE "|" ";" _parts "${_pair}")
+      list(GET _parts 0 _name)
+      list(GET _parts 1 _src)
+      add_executable(${_name} EXCLUDE_FROM_ALL ${_src})
+      target_include_directories(${_name} PRIVATE ${_strata_gpu_include_directories})
+      add_test(NAME ${_name} COMMAND ${_name})
+    endforeach()
+  endif()
 endmacro()

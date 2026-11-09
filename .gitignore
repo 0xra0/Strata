@@ -47,6 +47,15 @@ td.log
 /terminal/strata-*.log
 /strata-*.log
 /terminal/build-strata.bat
+/run-*.bat*
+/run-*.sh*
+/strata-*.json*
+/strata-*.log*
+*.bak*
+*.backup
+*.before-*
+*.working
+translation-check.json
 /build-strata.bat
 /terminal/build-strata-cuda12.bat
 /build-strata-cuda12.bat

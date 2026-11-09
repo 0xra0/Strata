@@ -5,6 +5,7 @@ from __future__ import annotations
 import collections
 import os
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -65,10 +66,20 @@ def listen_problem(host: str, port: int, e: OSError) -> str:
 def write_temporary(path: Path, parts: list) -> None:
     """#874: write `parts` (files) one after the other into `path`; on Windows with FILE_ATTRIBUTE_TEMPORARY
     (os.O_SHORT_LIVED), so the file normally never reaches the drive before it is deleted."""
+    # Embedding cache files are immutable. A single image can share its inode with
+    # the request: no second file payload, and cache eviction cannot remove the
+    # request's link. Cross-filesystem links fall back to a bounded streaming copy.
+    if len(parts) == 1:
+        try:
+            os.link(parts[0], path)
+            return
+        except OSError:
+            pass
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0) | getattr(os, "O_SHORT_LIVED", 0)
     with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
         for part in parts:
-            f.write(Path(part).read_bytes())
+            with Path(part).open("rb") as src:
+                shutil.copyfileobj(src, f, length=1 << 20)
 
 
 # #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
