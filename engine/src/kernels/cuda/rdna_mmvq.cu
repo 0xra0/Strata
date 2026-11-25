@@ -422,6 +422,14 @@ bool arch_is_gfx11_wmma() {
 
 }  // namespace
 
+bool rdna2_head_only() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA2_HEAD");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 bool rdna_q6k_enabled() {
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_RDNA_Q6K"); v != nullptr && v[0] != '\0') return v[0] == '1' ? 1 : 0;
@@ -441,6 +449,10 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
     if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    // STRATA_RDNA2_HEAD=1 (opt-in, exact): restrict Wave32 DPP MMVQ to large-N vocab/head projections (n_out >= 32768)
+    // so RDNA2 gets the -25% LM head win without regressing small-N dense GEMVs.
+    const bool head_only = rdna2_head_only() && (std::getenv("STRATA_RDNA_Q6K") == nullptr || std::getenv("STRATA_RDNA_Q6K")[0] != '1');
+    if (head_only && (n_out < 32768 || w2v != nullptr)) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -490,6 +502,8 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
     if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const bool head_only = rdna2_head_only() && (std::getenv("STRATA_RDNA_Q6K") == nullptr || std::getenv("STRATA_RDNA_Q6K")[0] != '1');
+    if (head_only && (n_out < 32768 || w2v != nullptr)) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);

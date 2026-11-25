@@ -51,11 +51,17 @@ struct FusedGrArgs {
     /// 32 contiguous values here ([row][col / 32]).  w_inject stays bf16.
     const float* s_down = nullptr;
     const float* s_up = nullptr;
+    /// STRATA_HC_REQ4: non-zero when w_down / w_up hold 4-bit IQ4_NL packed codes (8 elems per uint32:
+    /// byte k low nibble = elem k, high nibble = elem k+4) paired with per-32 fp32 scale s_down / s_up.
+    uint8_t q4_down = 0;
+    uint8_t q4_up = 0;
 };
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr);
 /// STRATA_HC_Q8: n int8 codes with one fp32 scale per 32 -> bf16 (the prompt path's GEMMs take bf16).
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
+/// STRATA_HC_REQ4: n 4-bit IQ4_NL packed codes (8 elems/u32) with one fp32 scale per 32 -> bf16.
+void hc_iq4_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream);
 void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// STRATA_HC_Q8 on a bf16 pack: `out` (n_blocks * 34 bytes) = the Q8_0 blocks (fp16 d = amax / 127, round(x / d), ggml's
 /// reference rounding) of `n_blocks * 32` bf16 values on the device.
