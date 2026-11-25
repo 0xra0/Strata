@@ -129,12 +129,32 @@ __device__ __forceinline__ float dot8q(const uint32_t a, const uint32_t b, const
     for (int i = 0; i < 4; ++i) acc = fmaf((float) (int8_t) (b >> (8 * i)), x[4 + i], acc);
     return acc;
 }
-/// STRATA_HC_REQ8: the chunk at element `e` (a multiple of 8) of a matrix - bf16 `wb`, or (Q8 and `sq` non-null)
+__device__ __forceinline__ uint2 iq4_unpack8_u32(uint32_t q4) {
+    static constexpr int8_t kLut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    uint32_t lo = 0, hi = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t bv = (q4 >> (k * 8)) & 0xFFu;
+        lo |= ((uint32_t) (uint8_t) kLut[bv & 0xFu]) << (k * 8);
+        hi |= ((uint32_t) (uint8_t) kLut[(bv >> 4) & 0xFu]) << (k * 8);
+    }
+    return make_uint2(lo, hi);
+}
+/// STRATA_HC_REQ8 / STRATA_HC_REQ4: the chunk at element `e` (a multiple of 8) of a matrix - bf16 `wb`, or
+/// (Q4 and `sq` non-null) 4-bit IQ4_NL codes unpacked to 8 int8 codes in .x/.y, or (Q8 and `sq` non-null)
 /// int8 codes with scales `sq`, packed into the same uint4 register as 8 int8 codes in .x/.y and the 32-value block's
-/// scale in .z.  Q8 is a template parameter: the BF16 instantiations compile exactly as before.
-template <bool Q8>
+/// scale in .z.  Q8/Q4 are template parameters: the BF16 instantiations compile exactly as before.
+template <bool Q8, bool Q4 = false>
 __device__ __forceinline__ uint4 ldw(const uint16_t* wb, const float* sq, size_t e) {
-    if constexpr (Q8) {
+    if constexpr (Q4) {
+        if (sq != nullptr) {
+            const uint32_t q4 = __ldg(reinterpret_cast<const uint32_t*>(wb) + (e >> 3));
+            const uint2 v = iq4_unpack8_u32(q4);
+            return make_uint4(v.x, v.y, __float_as_uint(__ldg(sq + e / 32)), 0u);
+        }
+    } else if constexpr (Q8) {
         if (sq != nullptr) {
             const uint2 v = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const int8_t*>(wb) + e));
             return make_uint4(v.x, v.y, __float_as_uint(__ldg(sq + e / 32)), 0u);
@@ -142,9 +162,9 @@ __device__ __forceinline__ uint4 ldw(const uint16_t* wb, const float* sq, size_t
     }
     return __ldg(reinterpret_cast<const uint4*>(wb + e));
 }
-template <bool Q8>
+template <bool Q8, bool Q4 = false>
 __device__ __forceinline__ float dotw(const bool q8, const uint4 w, const float* x) {
-    if constexpr (Q8) {
+    if constexpr (Q8 || Q4) {
         if (q8) return __uint_as_float(w.z) * dot8q(w.x, w.y, x);
     }
     return dot8(w, x);
@@ -153,7 +173,7 @@ __device__ __forceinline__ float dotw(const bool q8, const uint4 w, const float*
 // The single-token down kernel keeps the whole normalised hidden row (D floats) in shared memory: static while it fits the
 // 48 KB a static allocation may take (Flash-Next: 40 KB), dynamic (opted in at the launch) beyond (hidden 3072 and up).
 constexpr bool kDownDynXn = (size_t) D * 4 + 512 > 48 * 1024;
-template <bool Q8 = false>
+template <bool Q8 = false, bool Q4 = false>
 __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float xn_static[kDownDynXn ? 1 : D];
     extern __shared__ __align__(16) float xn_dyn[];
@@ -200,11 +220,11 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     if (inject_block && (a.w_inject == nullptr || warp >= HC)) return;
     const uint16_t* wmat = inject_block ? a.w_inject : a.w_down;
-    const float* sq = (Q8 && !inject_block) ? a.s_down : nullptr;   // the inject rows stay bf16
-    const bool q8 = Q8 && !inject_block;
+    const float* sq = ((Q8 || Q4) && !inject_block) ? a.s_down : nullptr;   // the inject rows stay bf16
+    const bool q8 = (Q8 || Q4) && !inject_block;
     float acc = 0.0f;
 #pragma unroll 4
-    for (int j = lane; j < D / 8; j += 32) acc += dotw<Q8>(q8, ldw<Q8>(wmat, sq, (size_t) row * D + (size_t) j * 8), xn + j * 8);
+    for (int j = lane; j < D / 8; j += 32) acc += dotw<Q8, Q4>(q8, ldw<Q8, Q4>(wmat, sq, (size_t) row * D + (size_t) j * 8), xn + j * 8);
     acc = warp_sum(acc);
     if (lane != 0) return;
     if (inject_block) {
@@ -215,7 +235,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
     }
 }
 
-template <bool Q8 = false>
+template <bool Q8 = false, bool Q4 = false>
 __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float lo[LR];
     __shared__ float g[HC][UP_COLS];
@@ -226,10 +246,10 @@ __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     // 128 rows (4 streams x 32 columns), 16 per warp: 320 bf16 = 40 chunks of 8.
     for (int r = warp; r < HC * UP_COLS; r += WARPS) {
         const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N + d0 + dd;
-        const bool q8 = Q8;
-        float acc = dotw<Q8>(q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) lane * 8), lo + lane * 8);
+        const bool q8 = Q8 || Q4;
+        float acc = dotw<Q8, Q4>(q8, ldw<Q8, Q4>(a.w_up, a.s_up, (size_t) i * LR + (size_t) lane * 8), lo + lane * 8);
         if (lane < LR / 8 - 32)
-            acc += dotw<Q8>(q8, ldw<Q8>(a.w_up, a.s_up, (size_t) i * LR + (size_t) (32 + lane) * 8), lo + (32 + lane) * 8);
+            acc += dotw<Q8, Q4>(q8, ldw<Q8, Q4>(a.w_up, a.s_up, (size_t) i * LR + (size_t) (32 + lane) * 8), lo + (32 + lane) * 8);
         acc = warp_sum(acc);
         if (lane == 0) {
             float rv = a.R[i];
@@ -4292,7 +4312,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
         }
         return q8;
     }
-    if (rdna_gr_enabled()) {
+    if (rdna_gr_enabled() || a[0].q4_down || a[0].q4_up) {
         rdna_gr_read_multi(m.a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0);
         const cudaError_t er = cudaGetLastError();
         if (er != cudaSuccess) {
@@ -4537,13 +4557,16 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
     if (kDownDynXn) {
         static bool done[64] = {};   // the attribute belongs to each device, not the process (a layer split runs this on several cards)
         set_attr_once_per_device(done, [] {
-            cudaFuncSetAttribute(gr_down_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
-            cudaFuncSetAttribute(gr_down_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
+            cudaFuncSetAttribute(gr_down_kernel<false, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
+            cudaFuncSetAttribute(gr_down_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
+            cudaFuncSetAttribute(gr_down_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) down_smem);
         });
     }
-    if (a.s_down != nullptr) {   // STRATA_HC_REQ8
-        gr_down_kernel<true><<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
-        gr_up_kernel<true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
+    if (a.s_down != nullptr) {   // STRATA_HC_REQ8 / STRATA_HC_REQ4
+        if (a.q4_down) gr_down_kernel<false, true><<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
+        else gr_down_kernel<true, false><<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
+        if (a.q4_up) gr_up_kernel<false, true><<<UP_BLOCKS, THREADS, 0, st>>>(a);
+        else gr_up_kernel<true, false><<<UP_BLOCKS, THREADS, 0, st>>>(a);
     } else {
         gr_down_kernel<<<DOWN_BLOCKS + 1, THREADS, down_smem, st>>>(a);
         gr_up_kernel<<<UP_BLOCKS, THREADS, 0, st>>>(a);
@@ -4822,10 +4845,30 @@ __global__ void hc_q8_bf16_kernel(const int8_t* __restrict__ q, const float* __r
     b += 0x7fffu + ((b >> 16) & 1u);                  // round to nearest even (the values are finite)
     out[i] = (uint16_t) (b >> 16);
 }
+__global__ void hc_iq4_bf16_kernel(const uint32_t* __restrict__ q4, const float* __restrict__ sc, uint16_t* __restrict__ out,
+                                   long long n) {
+    static constexpr int8_t kLut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const uint32_t w32 = q4[i >> 3];
+    const int rem = (int) (i & 7);
+    const uint8_t bv = (uint8_t) (w32 >> ((rem & 3) * 8));
+    const uint8_t nib = (rem & 4) ? (bv >> 4) : (bv & 0xFu);
+    const float v = sc[i >> 5] * (float) kLut[nib];
+    uint32_t b = __float_as_uint(v);
+    b += 0x7fffu + ((b >> 16) & 1u);
+    out[i] = (uint16_t) (b >> 16);
+}
 }  // namespace
 
 void hc_q8_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream) {
     hc_q8_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const int8_t*) codes, scales, out, n);
+}
+
+void hc_iq4_to_bf16(const void* codes, const float* scales, uint16_t* out, long long n, void* stream) {
+    hc_iq4_bf16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint32_t*) codes, scales, out, n);
 }
 
 // ================================== the read as ONE persistent kernel (opt-in STRATA_HC_PERSIST=1, CUDA + HIP) ==============

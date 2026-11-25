@@ -592,8 +592,167 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
         }
         w->data = codes;
         w->q8_scale = scales;
+        w->hc_qtype = 1;
         w->resident = true;
         w->bytes = q.size() + sc.size() * 4;
+    }
+    bytes = total;
+    return true;
+}
+
+bool WeightTable::load_hc_q4(const std::string& pack_dir, int mode, uint64_t& bytes, std::string& err) {
+    // STRATA_HC_REQ4=1: all 4 HC projections (attn/ffn down & up) as IQ4_NL (4-bit nonlinear codebook + fp32/32 scale).
+    // STRATA_HC_REQ4=2: mixed precision (down = Q8, up = IQ4_NL) to preserve the 320-dim bottleneck while halving up.
+    static constexpr int8_t kIq4Lut[16] = {
+        -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+    };
+    auto nearest_iq4 = [](float v) -> uint8_t {
+        // Midpoints between consecutive sorted codebook entries in kIq4Lut[0..15].
+        static constexpr float kMid[15] = {
+            -115.5f, -93.5f, -74.0f, -57.0f, -42.0f, -28.5f, -16.0f, -4.5f,
+            7.0f, 19.0f, 31.5f, 45.5f, 61.0f, 79.0f, 101.0f
+        };
+        int lo = 0, hi = 15;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (v > kMid[mid]) lo = mid + 1;
+            else hi = mid;
+        }
+        return (uint8_t) lo;
+    };
+
+    bytes = 0;
+    struct Item {
+        WeightRef* w;
+        bool use_q4;
+    };
+    std::vector<Item> todo;
+    for (auto& [name, w] : table_) {
+        const bool is_down = name.find(".hc_attn_down.") != std::string::npos || name.find(".hc_ffn_down.") != std::string::npos;
+        const bool is_up = name.find(".hc_attn_up.") != std::string::npos || name.find(".hc_ffn_up.") != std::string::npos;
+        if ((!is_down && !is_up) || w.resident) continue;
+        if (w.kind != WeightKind::Bf16InF32 || w.ne0 % 32 != 0 ||
+            (w.src_bytes != (uint64_t) w.elements * 4 && w.src_bytes != (uint64_t) w.elements * 2)) {
+            err = "STRATA_HC_REQ4: " + name + " is not a BF16 tensor of whole 32-value blocks";
+            return false;
+        }
+        const bool use_q4 = (mode == 1) || (mode == 2 && is_up);
+        todo.push_back({&w, use_q4});
+    }
+    if (todo.empty()) return true;
+    auto al = [](uint64_t b) { return (b + 255) & ~(uint64_t) 255; };
+    uint64_t total = 0;
+    for (const auto& it : todo) {
+        const uint64_t cbytes = it.use_q4 ? ((uint64_t) it.w->elements / 2) : (uint64_t) it.w->elements;
+        total += al(cbytes) + al((uint64_t) it.w->elements / 32 * 4);
+    }
+    uint8_t* dev = nullptr;
+    if (cudaMalloc((void**) &dev, total) != cudaSuccess) { err = "STRATA_HC_REQ4: cudaMalloc failed"; return false; }
+
+    std::vector<float> src;
+    std::vector<uint8_t> codes_host;
+    std::vector<float> sc;
+    uint64_t at = 0;
+    for (const auto& it : todo) {
+        WeightRef* w = it.w;
+        const char* fn = file_name(w->file_id);
+        const std::string path = pack_dir + "/" + (fn ? fn : "?");
+        std::FILE* f = std::fopen(path.c_str(), "rb");
+        if (!f) { err = "STRATA_HC_REQ4: cannot open " + path; return false; }
+        src.resize((size_t) w->elements);
+        const bool raw16 = w->src_bytes == (uint64_t) w->elements * 2;
+#if defined(_WIN32)
+        bool ok = _fseeki64(f, (long long) w->src_off, SEEK_SET) == 0;
+#else
+        bool ok = fseeko(f, (off_t) w->src_off, SEEK_SET) == 0;
+#endif
+        if (ok && raw16) {
+            std::vector<uint16_t> h(src.size());
+            ok = std::fread(h.data(), 2, h.size(), f) == h.size();
+            for (size_t i = 0; ok && i < h.size(); ++i) {
+                const uint32_t b = (uint32_t) h[i] << 16;
+                std::memcpy(&src[i], &b, 4);
+            }
+        } else if (ok) {
+            ok = std::fread(src.data(), 4, src.size(), f) == src.size();
+        }
+        std::fclose(f);
+        if (!ok) { err = "STRATA_HC_REQ4: cannot read the source bytes"; return false; }
+
+        const size_t nb = src.size() / 32;
+        sc.resize(nb);
+        if (it.use_q4) {
+            codes_host.resize(src.size() / 2);
+            auto* out_u32 = reinterpret_cast<uint32_t*>(codes_host.data());
+            for (size_t b = 0; b < nb; ++b) {
+                const float* xb = src.data() + b * 32;
+                float amax = 0.f;
+                int max_idx = 0;
+                for (int j = 0; j < 32; ++j) {
+                    const float av = std::fabs(xb[j]);
+                    if (av > amax) { amax = av; max_idx = j; }
+                }
+                if (amax == 0.f) {
+                    sc[b] = 0.f;
+                    for (int g = 0; g < 4; ++g) out_u32[b * 4 + g] = 0x77777777u;  // zero scale anyway
+                    continue;
+                }
+                // Initial scale from signed extrema matching asymmetric IQ4_NL range [-127, 113]
+                float d = (xb[max_idx] < 0.f) ? (amax / 127.f) : (amax / 113.f);
+                uint8_t idx[32];
+                // 2-step coordinate-descent least-squares scale refinement (minimizes block L2 error)
+                for (int iter = 0; iter < 3; ++iter) {
+                    const float id = d > 0.f ? (1.f / d) : 0.f;
+                    double num = 0.0, den = 0.0;
+                    for (int j = 0; j < 32; ++j) {
+                        const uint8_t c = nearest_iq4(xb[j] * id);
+                        idx[j] = c;
+                        const double qv = (double) kIq4Lut[c];
+                        num += (double) xb[j] * qv;
+                        den += qv * qv;
+                    }
+                    if (iter < 2 && den > 0.0 && num > 0.0) {
+                        d = (float) (num / den);
+                    }
+                }
+                sc[b] = d;
+                // Pack 8 elems per uint32: byte k low nibble = elem k, high nibble = elem k+4
+                for (int g = 0; g < 4; ++g) {
+                    const uint8_t* p = idx + g * 8;
+                    uint32_t w32 = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t byte_v = (uint32_t) (p[k] & 0xFu) | ((uint32_t) (p[k + 4] & 0xFu) << 4);
+                        w32 |= byte_v << (k * 8);
+                    }
+                    out_u32[b * 4 + g] = w32;
+                }
+            }
+        } else {
+            codes_host.resize(src.size());
+            auto* q = reinterpret_cast<int8_t*>(codes_host.data());
+            for (size_t b = 0; b < nb; ++b) {
+                float amax = 0.f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(src[b * 32 + j]));
+                const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
+                sc[b] = d;
+                for (int j = 0; j < 32; ++j) q[b * 32 + j] = (int8_t) std::nearbyint(src[b * 32 + j] * id);
+            }
+        }
+
+        uint8_t* codes = dev + at;
+        at += al(codes_host.size());
+        float* scales = (float*) (dev + at);
+        at += al(sc.size() * 4);
+        if (cudaMemcpy(codes, codes_host.data(), codes_host.size(), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(scales, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "STRATA_HC_REQ4: upload failed";
+            return false;
+        }
+        w->data = codes;
+        w->q8_scale = scales;
+        w->hc_qtype = it.use_q4 ? 2 : 1;
+        w->resident = true;
+        w->bytes = codes_host.size() + sc.size() * 4;
     }
     bytes = total;
     return true;

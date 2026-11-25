@@ -99,7 +99,10 @@ struct WeightRef {
     bool resident = true;
     /// STRATA_HC_Q8 (experiment): non-null when `data` holds int8 codes [ne1][ne0] of a BF16 hyper-connection
     /// projection quantized Q8_0-style (one fp32 scale per 32 contiguous values, `q8_scale[ne1][ne0 / 32]`).
+    /// When `hc_qtype == 2` (STRATA_HC_REQ4), `data` holds 4-bit IQ4_NL packed codes (8 elems per uint32:
+    /// byte k low nibble = elem k, high nibble = elem k+4) with the same fp32 `q8_scale` per 32 values.
     const float* q8_scale = nullptr;
+    uint8_t hc_qtype = 0;   ///< 0 = BF16, 1 = Q8 (HC_REQ8), 2 = IQ4_NL (HC_REQ4)
 };
 
 struct LoadReport {
@@ -144,6 +147,9 @@ public:
     /// are read from the pack, quantized to int8 + one fp32 scale per 32 values, and uploaded to their own device
     /// allocation (`q8_scale` set).  Returns the bytes uploaded in `bytes`.
     bool load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err);
+    /// STRATA_HC_REQ4 (opt-in): quantize the skipped hyper-connection projections to 4-bit IQ4_NL (mode=1: all 4,
+    /// mode=2: Q8 down + IQ4_NL up) with 2-step LS scale refinement and upload to device (`hc_qtype == 2`).
+    bool load_hc_q4(const std::string& pack_dir, int mode, uint64_t& bytes, std::string& err);
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
     const std::map<std::string, WeightRef>& all() const { return table_; }

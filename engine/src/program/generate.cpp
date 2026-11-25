@@ -5986,12 +5986,16 @@ int main(int argc, char** argv) {
     // STRATA_HC_REQ8=1 (opt-in, changes the output): the hyper-connection projections are not loaded as BF16;
     // load_hc_q8 below requantizes them to int8 + an fp32 scale per 32 values (~0.56x the bytes), and the freed VRAM
     // goes to the expert cache like any other.  (Upstream's STRATA_HC_Q8 is a different thing: the GGUF's Q8_0 bytes.)
-    const bool hc_req8_env = std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
-    if (hc_req8_env && multi_gpu)
-        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8 does not support a layer split yet - the BF16 "
+    // STRATA_HC_REQ4=1|2 (opt-in, changes the output): 4-bit nonlinear IQ4_NL hyper-connection quantization with
+    // 2-step LS scale refinement (1 = all 4 HC projections IQ4_NL ~0.31x bytes, 2 = mixed Q8 down + IQ4_NL up ~0.44x).
+    const int hc_req4_env = std::getenv("STRATA_HC_REQ4") != nullptr ? std::atoi(std::getenv("STRATA_HC_REQ4")) : 0;
+    const bool hc_req8_env = hc_req4_env == 0 && std::getenv("STRATA_HC_REQ8") != nullptr && std::atoi(std::getenv("STRATA_HC_REQ8")) != 0;
+    if ((hc_req8_env || hc_req4_env > 0) && multi_gpu)
+        std::fprintf(stderr, "strata generate: WARNING: STRATA_HC_REQ8/REQ4 does not support a layer split yet - the BF16 "
                              "projections are used\n");
+    const int hc_q4 = (hc_req4_env == 1 || hc_req4_env == 2) && !multi_gpu ? hc_req4_env : 0;
     const bool hc_q8 = hc_req8_env && !multi_gpu;
-    if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
+    if (hc_q8 || hc_q4 > 0) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
@@ -6048,7 +6052,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: %s\n", err.c_str());
         return 1;
     }
-    if (hc_q8) {
+    if (hc_q4 > 0) {
+        uint64_t qb = 0;
+        if (!wt.load_hc_q4(o.pack, hc_q4, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+        std::fprintf(stderr, "strata generate: STRATA_HC_REQ4=%d (%s): hyper-connection projections loaded, %llu MiB\n",
+                     hc_q4, hc_q4 == 1 ? "all IQ4_NL" : "mixed Q8 down + IQ4_NL up", (unsigned long long) (qb >> 20));
+    } else if (hc_q8) {
         uint64_t qb = 0;
         if (!wt.load_hc_q8(o.pack, qb, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
         std::fprintf(stderr, "strata generate: STRATA_HC_REQ8: hyper-connection projections as int8 + fp32/32 scales, "
@@ -15090,11 +15099,25 @@ int main(int argc, char** argv) {
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
                               : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
                               : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+        // STRATA_SKIP_ZERO_PCIE=1 (opt-in, bitwise exact): under --mmap-experts with no pinned host experts,
+        // PCIe expert staging always fetches 0 experts, so disable PcieAuto/pcie_num and enable on-device VRAM hit
+        // planning to eliminate empty flagA/flagB host-spin barriers and zero-group PCIe launches.
+        const bool skip_zero_pcie = std::getenv("STRATA_SKIP_ZERO_PCIE") != nullptr &&
+                                    std::atoi(std::getenv("STRATA_SKIP_ZERO_PCIE")) != 0 &&
+                                    o.mmap_experts && !src.complement_pinned() && fs_swap == nullptr;
+        if (skip_zero_pcie && fetch_off == nullptr && !ver.pcie_balance_on()) {
+            pcie_auto.on = false;
+            o.pcie_frac = 0.0;
+            drive.d.pcie_num = 0;
+            split_drive.pcie_num[0] = 0;
+            split_drive_b.pcie_num[0] = 0;
+        }
         if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
-                std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                std::fprintf(stderr, "strata serve: %s: planning VRAM expert hits on-device "
+                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n",
+                             skip_zero_pcie ? "STRATA_SKIP_ZERO_PCIE=1" : "STRATA_VERIFY_DEVICE_HITS=1");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -24739,11 +24762,19 @@ int main(int argc, char** argv) {
         const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu ? "a layer split" : drive.d.peer != nullptr ? "a peer tier"
                               : drive.d.remote_count > 0 ? "helper GPUs" : nullptr;
+        const bool skip_zero_pcie = std::getenv("STRATA_SKIP_ZERO_PCIE") != nullptr &&
+                                    std::atoi(std::getenv("STRATA_SKIP_ZERO_PCIE")) != 0 &&
+                                    o.mmap_experts && !src.complement_pinned() && drive.d.fs == nullptr;
+        if (skip_zero_pcie && fetch_off == nullptr && !ver.pcie_balance_on()) {
+            o.pcie_frac = 0.0;
+            drive.d.pcie_num = 0;
+        }
         if (fetch_off == nullptr && drive.d.pcie_num == 0 && drive.d.fs == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
-                std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
-                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+                std::fprintf(stderr, "strata generate: %s: planning VRAM expert hits on-device "
+                                     "(--pcie-frac 0: no plan/PCIe flag waits)\n",
+                             skip_zero_pcie ? "STRATA_SKIP_ZERO_PCIE=1" : "STRATA_VERIFY_DEVICE_HITS=1");
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off

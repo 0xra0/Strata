@@ -42,6 +42,7 @@
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/route_smart.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -180,6 +181,77 @@ RouteResidentCfg& route_resident_cfg() {
     static const bool parsed = [] {
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT")) c.margin = (float) std::atof(v);
         if (const char* v = std::getenv("STRATA_ROUTE_RESIDENT_RANKS")) std::sscanf(v, "%d-%d", &c.lo, &c.hi);
+        return true;
+    }();
+    (void) parsed;
+    return c;
+}
+// STRATA_ROUTE_SMART="budget[,max_gap[,core_k[,win_share[,decode_only]]]]" (opt-in, default OFF):
+// perturbation-budgeted, window-coherent MoE routing.
+struct RouteSmartCfg;
+RouteSmartCfg& route_smart_cfg();
+struct RouteSmartCfg {
+    strata::kernels::RouteSmartParams p;
+    std::mutex mu;
+    std::map<int, unsigned long long*> blocks;
+    unsigned long long* stats_on(int dev) {
+        if (p.budget <= 0.0f || dev < 0) return nullptr;
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = blocks.find(dev);
+        if (it != blocks.end()) return it->second;
+        unsigned long long* ptr = nullptr;
+        {
+            const OnDevice on(dev);
+            if (cudaMalloc((void**) &ptr, 10 * sizeof(unsigned long long)) != cudaSuccess ||
+                cudaMemset(ptr, 0, 10 * sizeof(unsigned long long)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                if (ptr != nullptr) cudaFree(ptr);
+                ptr = nullptr;
+            }
+        }
+        if (blocks.empty()) {
+            std::atexit([] {
+                RouteSmartCfg& c = route_smart_cfg();
+                for (const auto& kv : c.blocks) {
+                    if (kv.second == nullptr) continue;
+                    unsigned long long h[10] = {};
+                    if (cudaSetDevice(kv.first) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess ||
+                        cudaMemcpy(h, kv.second, sizeof(h), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        continue;
+                    }
+                    const double mean_pert = h[1] ? (double) h[8] / (1e6 * (double) h[1]) : 0.0;
+                    const double orig_c = h[0] ? (double) h[6] / (double) h[0] : 0.0;
+                    const double fin_c = h[0] ? (double) h[7] / (double) h[0] : 0.0;
+                    std::fprintf(stderr,
+                                 "route-smart: budget=%g max_gap=%g core_k=%d win_share=%d decode_only=%d | "
+                                 "wins=%llu toks=%llu mod=%llu | misses %llu->%llu (vram_sw=%llu win_sw=%llu) | "
+                                 "distinct_cold/win %.2f->%.2f (%.1f%%) | mean_pert=%.4f\n",
+                                 c.p.budget, c.p.max_gap, c.p.core_k, c.p.win_share, c.p.decode_only,
+                                 h[0], h[1], h[9], h[2], h[3], h[4], h[5],
+                                 orig_c, fin_c, h[6] ? 100.0 * (1.0 - (double) h[7] / (double) h[6]) : 0.0, mean_pert);
+                }
+            });
+        }
+        blocks[dev] = ptr;
+        return ptr;
+    }
+};
+RouteSmartCfg& route_smart_cfg() {
+    static RouteSmartCfg c;
+    static const bool parsed = [] {
+        if (const char* v = std::getenv("STRATA_ROUTE_SMART")) {
+            float b = 0.0f, mg = 3.0f;
+            int ck = 2, ws = 1, dec = 1;
+            const int n = std::sscanf(v, "%f,%f,%d,%d,%d", &b, &mg, &ck, &ws, &dec);
+            if (n >= 1 && b > 0.0f) {
+                c.p.budget = b;
+                c.p.max_gap = mg;
+                c.p.core_k = ck;
+                c.p.win_share = ws;
+                c.p.decode_only = dec;
+            }
+        }
         return true;
     }();
     (void) parsed;
@@ -965,6 +1037,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     release_gpu_within_fn().store(&release_live_verifiers_within);
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     rr_stats_ = route_resident_cfg().stats_on(device_);   // STRATA_ROUTE_RESIDENT: this GPU's counters, outside graph capture
+    rsm_stats_ = route_smart_cfg().stats_on(device_);     // STRATA_ROUTE_SMART: this GPU's counters, outside graph capture
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
     strata::kernels::fused_gr_persist_init();   // opt-in STRATA_HC_PERSIST=1 (HIP)
     wt_ = &wt;
@@ -1423,7 +1496,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         device_hits_ = false;
 #else
         device_hits_ = !all_resident_ && !always_publish_ && hits.d_res != nullptr && hits.cache_base != nullptr &&
-                       device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS"));
+                       (device_hits_env_on(std::getenv("STRATA_VERIFY_DEVICE_HITS")) ||
+                        device_hits_env_on(std::getenv("STRATA_SKIP_ZERO_PCIE")));
 #endif
         if (device_hits_) device_plan_ = false;
     }
@@ -1805,6 +1879,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 a.q8_down = (const uint8_t*) wd[half]->hc_q8; a.q8_up = (const uint8_t*) wu[half]->hc_q8;
                 a.q8_inject = (const uint8_t*) wi[half]->hc_q8;
                 a.s_down = wd[half]->q8_scale; a.s_up = wu[half]->q8_scale;
+                a.q4_down = wd[half]->hc_qtype == 2 ? 1 : 0; a.q4_up = wu[half]->hc_qtype == 2 ? 1 : 0;
                 a.eps = EPS; a.lo = lo_ + t * g.hc_lr; a.rs = rs_ + t * HC;
                 a.inject_out = inj_out + t * HC; a.mixed = mixed_ + t * N;
                 if (qcnt_ != nullptr) {   // S26 STRATA_QFUSE: the consumer's q8_1 image written by the read itself
@@ -2668,7 +2743,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const float route_prior = g_route_prior();
         if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
-        if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
+        if (route_smart_cfg().p.budget > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
+            // STRATA_ROUTE_SMART: perturbation-budgeted, window-coherent routing (opt-in, changes the output)
+            strata::kernels::route_smart_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert,
+                                               ids_ + tb * K, w_ + tb * K, n,
+                                               route_smart_cfg().p, rsm_stats_, cs);
+        } else if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
             // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {
                 native_route_resident(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, hits_.d_res + l * g.n_expert, n,

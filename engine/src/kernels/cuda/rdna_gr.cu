@@ -34,7 +34,7 @@ constexpr int UC = 16;
 constexpr int UB = N / UC;
 
 unsigned* g_gr_bar[64] = {};
-int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
+int g_gr_can_fuse[64][3] = {};   // [dev][mode: 0=Q8, 1=mixed, 2=Q4]: 0 unknown, 1 no, 2 yes
 
 struct RdnaGr {
     FusedGrArgs a[kFusedGrMaxT];
@@ -54,6 +54,28 @@ __device__ __forceinline__ uint2 ntload2(const uint2* p) {
     const u32x2 v = __builtin_nontemporal_load(reinterpret_cast<const u32x2*>(p));
     return make_uint2(v.x, v.y);
 }
+__device__ __forceinline__ uint32_t ntload1(const uint32_t* p) {
+    return __builtin_nontemporal_load(p);
+}
+// Unpack 8 4-bit IQ4_NL codes (byte k lo nibble = elem k, hi nibble = elem k+4) to 8 signed int8 values in uint2
+// using RDNA native 6x v_perm_b32 (0 LDS traffic, 0 bank conflicts).
+__device__ __forceinline__ uint2 iq4_unpack8_rdna(uint32_t q4) {
+    constexpr uint32_t t0 = 0xBFAD9881u;  // -127, -104, -83, -65
+    constexpr uint32_t t1 = 0xF6EADDCFu;  // -49,  -35,  -22, -10
+    constexpr uint32_t t2 = 0x26190D01u;  //   1,   13,   25,  38
+    constexpr uint32_t t3 = 0x71594535u;  //  53,   69,   89, 113
+    const uint32_t q_lo = q4;
+    const uint32_t q_hi = q4 >> 4;
+    const uint32_t s0 = q_lo & 0x07070707u;
+    const uint32_t s1 = q_hi & 0x07070707u;
+    const uint32_t a0 = __builtin_amdgcn_perm(t1, t0, s0);
+    const uint32_t a1 = __builtin_amdgcn_perm(t1, t0, s1);
+    const uint32_t c0 = __builtin_amdgcn_perm(t3, t2, s0);
+    const uint32_t c1 = __builtin_amdgcn_perm(t3, t2, s1);
+    const uint32_t lo = __builtin_amdgcn_perm(c0, a0, 0x03020100u | ((q_lo & 0x08080808u) >> 1));
+    const uint32_t hi = __builtin_amdgcn_perm(c1, a1, 0x03020100u | ((q_hi & 0x08080808u) >> 1));
+    return make_uint2(lo, hi);
+}
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 #define STRATA_GR_DPP(v, ctrl) __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), ctrl, 0xf, 0xf, false))
@@ -64,6 +86,15 @@ __device__ __forceinline__ float wsum(float v) {
     v += STRATA_GR_DPP(v, 0x141);
     v += STRATA_GR_DPP(v, 0x140);
     v += __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false));
+    return v;
+}
+
+__device__ __forceinline__ float wmax(float v) {
+    v = fmaxf(v, STRATA_GR_DPP(v, 0xB1));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x4E));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x141));
+    v = fmaxf(v, STRATA_GR_DPP(v, 0x140));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(0, __float_as_int(v), 0x76543210, 0xfedcba98, false, false)));
     return v;
 }
 
@@ -233,8 +264,8 @@ __device__ __forceinline__ void inject_slice(const RdnaGr& m, int slice) {
     }
 }
 
-// Per-32 FP32-scale int8 weights (0.2.18 FusedGrArgs: w_down holds int8 codes, s_down holds float scales).
-template <int T, int RW>
+// Per-32 FP32-scale int8 (Q4=false) or 4-bit IQ4_NL (Q4=true) weights.
+template <int T, int RW, bool Q4 = false>
 __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, const int by) {
     __shared__ __align__(16) uint32_t xq[T][H / 4];
     __shared__ float xd[T][H / 32];
@@ -247,7 +278,8 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     }
     const int8_t* qd = reinterpret_cast<const int8_t*>(m.a[0].w_down);
     const float* sd = m.a[0].s_down;
-    uint2 wq[RW][HQ];
+    uint2 wq[Q4 ? 1 : RW][Q4 ? 1 : HQ];
+    uint32_t wq4[Q4 ? RW : 1][Q4 ? HQ : 1];
     float wd[RW][HQ];
     bool act[RW];
 #pragma unroll
@@ -255,12 +287,21 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
         const int row = (rg * WV + wv) * RW + r;
         act[r] = row < LR;
         if (!act[r]) continue;
-        const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
         const float* s2 = sd + (size_t) row * (D / 32) + (c * N + h * H) / 32;
+        if constexpr (Q4) {
+            const uint32_t* w1 = reinterpret_cast<const uint32_t*>(m.a[0].w_down) + (size_t) row * (D / 8) + (c * N + h * H) / 8;
 #pragma unroll
-        for (int q = 0; q < HQ; ++q) {
-            wq[r][q] = ntload2(w2 + lane + 32 * q);
-            wd[r][q] = s2[(lane + 32 * q) >> 2];
+            for (int q = 0; q < HQ; ++q) {
+                wq4[r][q] = ntload1(w1 + lane + 32 * q);
+                wd[r][q] = s2[(lane + 32 * q) >> 2];
+            }
+        } else {
+            const uint2* w2 = reinterpret_cast<const uint2*>(qd + (size_t) row * D + c * N + h * H);
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) {
+                wq[r][q] = ntload2(w2 + lane + 32 * q);
+                wd[r][q] = s2[(lane + 32 * q) >> 2];
+            }
         }
     }
     const int e0 = c * N + h * H;
@@ -302,6 +343,15 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
         for (int w = 0; w < WV; ++w) s += sq[w][t];
         m.ss[t * 2 * HC + slice] = s;
     }
+    // Unpack IQ4_NL codes once after HBM loads overlapped with activation prep/quant4.
+    uint2 wu4[Q4 ? RW : 1][Q4 ? HQ : 1];
+    if constexpr (Q4) {
+#pragma unroll
+        for (int r = 0; r < RW; ++r) {
+#pragma unroll
+            for (int q = 0; q < HQ; ++q) wu4[r][q] = iq4_unpack8_rdna(wq4[r][q]);
+        }
+    }
 #pragma unroll 1
     for (int k = 0; k < T; ++k) {
         float acc[RW];
@@ -314,7 +364,11 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
             const float ad = xd[k][ch >> 2];
 #pragma unroll
             for (int r = 0; r < RW; ++r) {
-                acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wq[r][q], av), acc[r]);
+                const uint2 wv_cur = [&]() -> uint2 {
+                    if constexpr (Q4) return wu4[r][q];
+                    else return wq[r][q];
+                }();
+                acc[r] = fmaf(wd[r][q] * ad, (float) dot8i(wv_cur, av), acc[r]);
             }
         }
 #pragma unroll
@@ -326,9 +380,9 @@ __device__ __forceinline__ void down_a8_body(const RdnaGr& m, const int bx, cons
     }
 }
 
-template <int T, int RW>
+template <int T, int RW, bool Q4 = false>
 __global__ void __launch_bounds__(TH) rdna_gr_down_a8(RdnaGr m) {
-    down_a8_body<T, RW>(m, blockIdx.x, blockIdx.y);
+    down_a8_body<T, RW, Q4>(m, blockIdx.x, blockIdx.y);
 }
 
 struct RdnaQ81 {
@@ -353,11 +407,8 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     if (wave >= T) return;
     const int c0 = (d0 / 32) * 32;
     const float xi = *reinterpret_cast<const volatile float*>(m.a[wave].mixed + c0 + lane);
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float amax = wmax(fabsf(xi));
+    const float sum = wsum(xi);
     const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     RdnaQ81* y = reinterpret_cast<RdnaQ81*>(m.a[wave].q8_mixed) + c0 / 32;
@@ -365,7 +416,7 @@ __device__ __forceinline__ void q8_tail(const RdnaGr& m, int d0) {
     if (lane == 0) y->ds = q8_1_ds(d, sum);
 }
 
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool Q8 = false, bool A8 = false, bool Q4 = false>
 __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     __shared__ __align__(16) uint32_t loq[A8 ? T : 1][LR / 4];
     __shared__ float lod[A8 ? T : 1][LR / 32];
@@ -375,10 +426,19 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     const int t = threadIdx.x;
     const int rr = t >> 2, q = t & 3;
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
-    uint4 w[10];
-    uint2 w8[10];
-    float d8[10];
-    if constexpr (Q8) {
+    uint4 w[(!Q8 && !Q4) ? 10 : 1];
+    uint2 w8[(Q8 || Q4) ? 10 : 1];
+    uint32_t w4q[Q4 ? 10 : 1];
+    float d8[(Q8 || Q4) ? 10 : 1];
+    if constexpr (Q4) {
+        const uint32_t* w1 = reinterpret_cast<const uint32_t*>(m.a[0].w_up) + (size_t) i * (LR / 8);
+        const float* su = m.a[0].s_up;
+#pragma unroll
+        for (int u = 0; u < 10; ++u) {
+            w4q[u] = ntload1(w1 + q + 4 * u);
+            d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+        }
+    } else if constexpr (Q8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
@@ -425,6 +485,10 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
         }
         __syncthreads();
     }
+    if constexpr (Q4) {
+#pragma unroll
+        for (int u = 0; u < 10; ++u) w8[u] = iq4_unpack8_rdna(w4q[u]);
+    }
     float acc[T];
 #pragma unroll
     for (int k = 0; k < T; ++k) {
@@ -436,8 +500,9 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
             else if constexpr (Q8) a = dot8q(w8[u], d8[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
             else a = dot8(w[u], *reinterpret_cast<const float4*>(&lo[k][j]), *reinterpret_cast<const float4*>(&lo[k][j + 4]), a);
         }
-        a += __shfl_xor_sync(0xffffffffu, a, 1);
-        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        // 4-lane quad reduction via Wave32 DPP (0 LDS traffic vs __shfl_xor_sync ds_bpermute)
+        a += STRATA_GR_DPP(a, 0xB1);
+        a += STRATA_GR_DPP(a, 0x4E);
         acc[k] = a;
     }
     if (q == 0) {
@@ -463,9 +528,9 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     if (m.a[0].q8_mixed != nullptr) q8_tail<T>(m, bx * UC);
 }
 
-template <int T, bool Q8 = false, bool A8 = false>
+template <int T, bool Q8 = false, bool A8 = false, bool Q4 = false>
 __global__ void __launch_bounds__(TH) rdna_gr_up(RdnaGr m) {
-    up_body<T, Q8, A8>(m, blockIdx.x);
+    up_body<T, Q8, A8, Q4>(m, blockIdx.x);
 }
 
 __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nblocks, uint64_t t0) {
@@ -497,14 +562,14 @@ __device__ __forceinline__ bool grid_barrier_bounded(unsigned* bar, unsigned nbl
     return ok != 0;
 }
 
-template <int T>
+template <int T, bool Q4_DOWN = false, bool Q4_UP = false>
 __global__ void __launch_bounds__(TH) rdna_gr_fused(RdnaGr m) {
     constexpr int NBX = LR / (2 * WV) + 1;
     const uint64_t t0 = (uint64_t) wall_clock64();
     const int b = (int) blockIdx.x;
-    down_a8_body<T, 2>(m, b % NBX, b / NBX);
+    down_a8_body<T, 2, Q4_DOWN>(m, b % NBX, b / NBX);
     if (!grid_barrier_bounded(m.bar, gridDim.x, t0)) return;
-    if (b < UB) up_body<T, true, true>(m, b);
+    if (b < UB) up_body<T, true, true, Q4_UP>(m, b);
 }
 
 // The fused read is asked for with STRATA_GR_FUSED=1 only (any other value, 0 included, leaves it off and allocates nothing).
@@ -516,33 +581,46 @@ bool gr_fused_requested() {
     return req;
 }
 
+template <int T, bool Q4_DOWN, bool Q4_UP>
+void launch_gr_quant(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev, int fuse_slot) {
+    const bool fused_req = gr_fused_requested();
+    constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
+    if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+        if (g_gr_can_fuse[dev][fuse_slot] == 0) {
+            int cus = 0, per = 0;
+            cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
+            (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8, Q4_DOWN, Q4_UP>, TH, 0);
+#if defined(_WIN32)
+            constexpr bool kWin = true;
+#else
+            constexpr bool kWin = false;
+#endif
+            const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
+            g_gr_can_fuse[dev][fuse_slot] = plan.can_fuse_fixed ? 2 : 1;
+        }
+        if (g_gr_can_fuse[dev][fuse_slot] == 2) {
+            rdna_gr_fused<T, Q4_DOWN, Q4_UP><<<kFusedBlocks, TH, 0, st>>>(m);
+            return;
+        }
+    }
+    rdna_gr_down_a8<T, 2, Q4_DOWN><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
+    if (sb) gpu_stamp(sb, si + 1, st);
+    rdna_gr_up<T, true, true, Q4_UP><<<UB, TH, 0, st>>>(m);
+}
+
 template <int T>
 void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si, int dev) {
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
-        const bool fused_req = gr_fused_requested();
-        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 168 blocks
-        if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
-            if (g_gr_can_fuse[dev] == 0) {
-                int cus = 0, per = 0;
-                cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
-                (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0);
-#if defined(_WIN32)
-                constexpr bool kWin = true;
-#else
-                constexpr bool kWin = false;
-#endif
-                const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
-                g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
-            }
-            if (g_gr_can_fuse[dev] == 2) {
-                rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
-                return;
-            }
+        if (m.a[0].q4_down && m.a[0].q4_up) {
+            launch_gr_quant<T, true, true>(m, st, sb, si, dev, 2);
+            return;
         }
-        rdna_gr_down_a8<T, 2><<<dim3(LR / (2 * WV) + 1, 2 * HC), TH, 0, st>>>(m);
-        if (sb) gpu_stamp(sb, si + 1, st);
-        rdna_gr_up<T, true, true><<<UB, TH, 0, st>>>(m);
+        if (!m.a[0].q4_down && m.a[0].q4_up) {
+            launch_gr_quant<T, false, true>(m, st, sb, si, dev, 1);
+            return;
+        }
+        launch_gr_quant<T, false, false>(m, st, sb, si, dev, 0);
         return;
     }
     rdna_gr_down<T, 2><<<dim3((PR + 2 * WV - 1) / (2 * WV), 2 * HC), TH, 0, st>>>(m);

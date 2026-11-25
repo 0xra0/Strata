@@ -374,13 +374,21 @@ bool arch_is_gfx11_wmma() {
 
 }  // namespace
 
+bool rdna2_head_only() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA2_HEAD");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
 bool rdna_q6k_enabled() {
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
         return 0;
     }();
-    if (env == 0) return false;
+    if (env == 0) return rdna2_head_only();
     return env == 1 ? true : arch_is_rdna3_or_4();
 }
 
@@ -391,6 +399,10 @@ bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, i
 bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                    const void* w2v, float* y2, int n_out2) {
     if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    // STRATA_RDNA2_HEAD=1 (opt-in, exact): restrict Wave32 DPP MMVQ to large-N vocab/head projections (n_out >= 32768)
+    // so RDNA2 gets the -25% LM head win without regressing small-N dense GEMVs.
+    const bool head_only = rdna2_head_only() && (std::getenv("STRATA_RDNA_Q6K") == nullptr || std::getenv("STRATA_RDNA_Q6K")[0] != '1');
+    if (head_only && (n_out < 32768 || w2v != nullptr)) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);
@@ -404,11 +416,11 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && !head_only && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
                 kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && !head_only && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
                 kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 23:
@@ -438,6 +450,8 @@ bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out,
 bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream,
                     const void* w2v, float* y2, int n_out2) {
     if (!rdna_q6k_enabled() || n_in % QK != 0 || ncols < 1 || ncols > 16) return false;
+    const bool head_only = rdna2_head_only() && (std::getenv("STRATA_RDNA_Q6K") == nullptr || std::getenv("STRATA_RDNA_Q6K")[0] != '1');
+    if (head_only && (n_out < 32768 || w2v != nullptr)) return false;
     if (w2v != nullptr && n_out % 8 != 0) return false;
     const auto* wb = static_cast<const uint8_t*>(w);
     const auto* w2 = static_cast<const uint8_t*>(w2v);

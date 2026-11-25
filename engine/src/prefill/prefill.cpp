@@ -3988,7 +3988,10 @@ bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, 
             }
             cap = w->elements;
         }
-        strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
+        if (w->hc_qtype == 2)
+            strata::kernels::hc_iq4_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
+        else
+            strata::kernels::hc_q8_to_bf16(w->data, w->q8_scale, scratch, (long long) w->elements, stream);
         wb = scratch;
     }
     const bool ct = g_cold.begin();
