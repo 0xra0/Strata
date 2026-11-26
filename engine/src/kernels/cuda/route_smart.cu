@@ -38,10 +38,13 @@ __device__ __forceinline__ void warp_argmax(float& score, int& eid, float& raw_l
 // One block of n_tok warps (up to kMaxChunkT = 16 warps = 512 threads).
 // Each warp owns one token `t`; each lane owns 16 experts: e = lane + 32 * i.
 __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* __restrict__ res,
+                              const uint32_t* __restrict__ warm_bits,
                               int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok,
                               float budget, float max_gap, int core_k, int win_share,
+                              float warm_cost_mult, float cold_budget_mult, float layer_mult, float sens_gain,
                               unsigned long long* __restrict__ stats) {
     __shared__ uint32_t s_win[16];
+    __shared__ uint32_t s_warm[16];
     __shared__ uint32_t s_orig_cold[16];
     __shared__ uint32_t s_final_cold[16];
 
@@ -49,6 +52,7 @@ __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* _
     const int lane = threadIdx.x & 31;
     if (warp == 0 && lane < 16) {
         s_win[lane] = 0u;
+        s_warm[lane] = (warm_bits != nullptr) ? warm_bits[lane] : 0u;
         s_orig_cold[lane] = 0u;
         s_final_cold[lane] = 0u;
     }
@@ -106,17 +110,39 @@ __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* _
         }
     }
 
+    // Compute effective token budget (Phase 2 SMART v2: layer sensitivity + token margin adaptation).
+    const int ck_clamped = core_k < 0 ? 0 : (core_k > kK ? kK : core_k);
+    float tok_budget = budget * layer_mult;
+    if (valid_ids && sens_gain > 0.0f && ck_clamped > 0 && ck_clamped < kK) {
+        // Margin between top-1 and first unprotected rank: small margin => contested/sensitive token => lower budget.
+        const float margin = cur_l[0] - cur_l[ck_clamped];
+        float tok_scale = 1.0f;
+        if (margin < 1.0f) {
+            const float tight = fmaxf(0.0f, 1.0f - fmaxf(0.0f, margin));
+            tok_scale = fmaxf(0.50f, 1.0f - sens_gain * tight);
+        } else if (margin > 1.5f) {
+            const float loose = fminf(1.0f, (margin - 1.5f) * 0.5f);
+            tok_scale = 1.0f + 0.25f * sens_gain * loose;
+        }
+        tok_budget *= tok_scale;
+    }
+    const bool use_warm = (warm_bits != nullptr) && (warm_cost_mult != 1.0f || cold_budget_mult != 1.0f);
+    auto eff_cost_of = [&](int e_id, float raw_cost) -> float {
+        if (!use_warm) return raw_cost;
+        const bool is_warm = bit_test(s_warm, e_id);
+        return is_warm ? (raw_cost * warm_cost_mult) : (raw_cost / fmaxf(0.25f, cold_budget_mult));
+    };
+
     // Phase 1: Protect top core_k ranks; any cold expert among them MUST run on CPU -> register in s_win.
     if (valid_ids && lane == 0) {
-        const int ck = core_k < 0 ? 0 : (core_k > kK ? kK : core_k);
-        for (int r = 0; r < ck; ++r) {
+        for (int r = 0; r < ck_clamped; ++r) {
             if (!cur_res[r]) bit_set_atomic(s_win, cur_id[r]);
         }
     }
     __syncthreads();
 
     // Phase 2: Find best unpicked VRAM logit for this token; any non-core cold expert whose minimum possible
-    // VRAM-swap cost already exceeds (max_gap, budget) is very likely to stay cold -> pre-register in s_win
+    // VRAM-swap cost already exceeds (max_gap, tok_budget) is very likely to stay cold -> pre-register in s_win
     // so sibling tokens in the same window can reuse it at zero extra CPU/SSD bandwidth.
     if (valid_ids && win_share != 0) {
         float best_vram_l = -FLT_MAX;
@@ -131,12 +157,12 @@ __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* _
             best_vram_l = fmaxf(best_vram_l, __shfl_xor_sync(0xffffffffu, best_vram_l, m, 32));
         }
         if (lane == 0) {
-            const int ck = core_k < 0 ? 0 : (core_k > kK ? kK : core_k);
-            for (int r = ck; r < kK; ++r) {
+            for (int r = ck_clamped; r < kK; ++r) {
                 if (!cur_res[r] && !bit_test(s_win, cur_id[r])) {
                     const float gap = cur_l[r] - best_vram_l;
-                    const float cost = gap > 0.0f ? cur_w[r] * gap : 0.0f;
-                    if (gap > max_gap || cost > budget) {
+                    const float raw_cost = gap > 0.0f ? cur_w[r] * gap : 0.0f;
+                    const float ecost = eff_cost_of(cur_id[r], raw_cost);
+                    if (gap > max_gap || ecost > tok_budget) {
                         bit_set_atomic(s_win, cur_id[r]);
                     }
                 }
@@ -153,8 +179,8 @@ __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* _
     bool modified = false;
 
     if (valid_ids) {
-        const int ck = core_k < 0 ? 0 : (core_k > kK ? kK : core_k);
-        float rem_budget = budget;
+        const int ck = ck_clamped;
+        float rem_budget = tok_budget;
         uint16_t win_mask = 0u;
         if (win_share != 0) {
 #pragma unroll
@@ -196,16 +222,19 @@ __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* _
             warp_argmax(best_sc, best_f, best_raw);
             if (best_f >= kE) break;
 
-            // Among currently eligible cold slots, pick the one with minimum perturbation cost w[r] * max(0, l[e] - best_raw).
+            // Among currently eligible cold slots, pick the one with minimum effective perturbation cost.
             int best_r = -1;
-            float best_cost = FLT_MAX;
+            float best_ecost = FLT_MAX;
+            float best_raw_cost = 0.0f;
             for (int r = ck; r < kK; ++r) {
                 if (!eligible[r]) continue;
                 const float gap = cur_l[r] - best_raw;
                 if (gap > max_gap) continue;
-                const float cost = gap > 0.0f ? cur_w[r] * gap : 0.0f;
-                if (cost <= rem_budget && (cost < best_cost || (cost == best_cost && r > best_r))) {
-                    best_cost = cost;
+                const float raw_cost = gap > 0.0f ? cur_w[r] * gap : 0.0f;
+                const float ecost = eff_cost_of(cur_id[r], raw_cost);
+                if (ecost <= rem_budget && (ecost < best_ecost || (ecost == best_ecost && r > best_r))) {
+                    best_ecost = ecost;
+                    best_raw_cost = raw_cost;
                     best_r = r;
                 }
             }
@@ -220,8 +249,8 @@ __global__ void route_smart_k(const float* __restrict__ logits, const int32_t* _
             const bool f_in_vram = res[best_f] >= 0;
             cur_res[best_r] = f_in_vram ? 1 : 0;
             eligible[best_r] = 0;
-            rem_budget -= best_cost;
-            spent_pert += best_cost;
+            rem_budget -= best_ecost;
+            spent_pert += best_raw_cost;
             modified = true;
             if (f_in_vram) ++swapped_vram;
             else ++swapped_win;
@@ -292,8 +321,10 @@ void route_smart_top10(const float* logits, const int32_t* res_layer, int32_t* i
     for (int off = 0; off < n_tok; off += kMaxChunkT) {
         const int nt = (n_tok - off) < kMaxChunkT ? (n_tok - off) : kMaxChunkT;
         route_smart_k<<<1, nt * 32, 0, st>>>(
-            logits + (size_t) off * kE, res_layer, ids + (size_t) off * kK, weights + (size_t) off * kK,
-            nt, params.budget, params.max_gap, params.core_k, params.win_share, stats);
+            logits + (size_t) off * kE, res_layer, params.warm_layer,
+            ids + (size_t) off * kK, weights + (size_t) off * kK,
+            nt, params.budget, params.max_gap, params.core_k, params.win_share,
+            params.warm_cost_mult, params.cold_budget_mult, params.layer_mult, params.sens_gain, stats);
     }
 }
 

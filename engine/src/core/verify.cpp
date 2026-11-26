@@ -192,6 +192,9 @@ struct RouteSmartCfg;
 RouteSmartCfg& route_smart_cfg();
 struct RouteSmartCfg {
     strata::kernels::RouteSmartParams p;
+    bool v2_on = false;
+    int edge_layers = 0;
+    float edge_mult = 1.0f;
     std::mutex mu;
     std::map<int, unsigned long long*> blocks;
     unsigned long long* stats_on(int dev) {
@@ -224,10 +227,15 @@ struct RouteSmartCfg {
                     const double orig_c = h[0] ? (double) h[6] / (double) h[0] : 0.0;
                     const double fin_c = h[0] ? (double) h[7] / (double) h[0] : 0.0;
                     std::fprintf(stderr,
-                                 "route-smart: budget=%g max_gap=%g core_k=%d win_share=%d decode_only=%d | "
-                                 "wins=%llu toks=%llu mod=%llu | misses %llu->%llu (vram_sw=%llu win_sw=%llu) | "
+                                 "route-smart: budget=%g max_gap=%g core_k=%d win_share=%d decode_only=%d",
+                                 c.p.budget, c.p.max_gap, c.p.core_k, c.p.win_share, c.p.decode_only);
+                    if (c.v2_on) {
+                        std::fprintf(stderr, " v2(warm_m=%g cold_m=%g edge=%dx%g sens=%g)",
+                                     c.p.warm_cost_mult, c.p.cold_budget_mult, c.edge_layers, c.edge_mult, c.p.sens_gain);
+                    }
+                    std::fprintf(stderr,
+                                 " | wins=%llu toks=%llu mod=%llu | misses %llu->%llu (vram_sw=%llu win_sw=%llu) | "
                                  "distinct_cold/win %.2f->%.2f (%.1f%%) | mean_pert=%.4f\n",
-                                 c.p.budget, c.p.max_gap, c.p.core_k, c.p.win_share, c.p.decode_only,
                                  h[0], h[1], h[9], h[2], h[3], h[4], h[5],
                                  orig_c, fin_c, h[6] ? 100.0 * (1.0 - (double) h[7] / (double) h[6]) : 0.0, mean_pert);
                 }
@@ -250,6 +258,21 @@ RouteSmartCfg& route_smart_cfg() {
                 c.p.core_k = ck;
                 c.p.win_share = ws;
                 c.p.decode_only = dec;
+            }
+        }
+        // STRATA_ROUTE_SMART_V2="warm_mult[,cold_mult[,edge_layers[,edge_mult[,sens_gain]]]]" (opt-in, default OFF):
+        // tier-aware (OS page-cache RAM-warm vs SSD-cold), layer-edge protected, margin-adaptive SMART v2.
+        if (const char* v2 = std::getenv("STRATA_ROUTE_SMART_V2"); v2 != nullptr && v2[0] != '\0' && v2[0] != '0') {
+            float wm = 1.8f, cm = 1.35f, em = 0.65f, sg = 0.4f;
+            int el = 4;
+            const int n = std::sscanf(v2, "%f,%f,%d,%f,%f", &wm, &cm, &el, &em, &sg);
+            if (n >= 1 && wm > 0.0f) {
+                c.v2_on = true;
+                c.p.warm_cost_mult = wm;
+                c.p.cold_budget_mult = cm > 0.0f ? cm : 1.0f;
+                c.edge_layers = el > 0 ? el : 0;
+                c.edge_mult = em > 0.0f ? em : 1.0f;
+                c.p.sens_gain = sg >= 0.0f ? sg : 0.0f;
             }
         }
         return true;
@@ -1300,6 +1323,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         one_ = b.take<int32_t>(4);
         hist_snap_ = b.take<float>(T * HS);
         ple_key_ = b.take<float>(T * (uint64_t) strata::kernels::NG_HC_DIM); ple_val_ = b.take<float>(T * N);
+        rsm_warm_words_ = (size_t) g.n_layers * (size_t) ((g.n_expert + 31) / 32);
+        rsm_warm_ = b.take<uint32_t>(rsm_warm_words_);
     };
     Bump count;
     carve(count);
@@ -2744,10 +2769,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
         if (route_smart_cfg().p.budget > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
-            // STRATA_ROUTE_SMART: perturbation-budgeted, window-coherent routing (opt-in, changes the output)
+            // STRATA_ROUTE_SMART (+ optional Phase 2 STRATA_ROUTE_SMART_V2): perturbation-budgeted, window-coherent routing
+            const RouteSmartCfg& rsc = route_smart_cfg();
+            strata::kernels::RouteSmartParams lp = rsc.p;
+            if (rsc.v2_on) {
+                if (rsm_warm_ != nullptr) lp.warm_layer = rsm_warm_ + (size_t) l * 16u;
+                if (rsc.edge_layers > 0 && (l < rsc.edge_layers || l >= g.n_layers - rsc.edge_layers))
+                    lp.layer_mult = rsc.edge_mult;
+            }
             strata::kernels::route_smart_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert,
                                                ids_ + tb * K, w_ + tb * K, n,
-                                               route_smart_cfg().p, rsm_stats_, cs);
+                                               lp, rsm_stats_, cs);
         } else if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
             // STRATA_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)
             try {
@@ -5950,6 +5982,23 @@ bool Verifier::copy_logits(int t, float* host) const {
     ensure_full_logits(last_t_, true);
     return cudaMemcpy(host, head_logits_ + (size_t) t * (size_t) n_vocab_, (size_t) n_vocab_ * sizeof(float),
                       cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
+bool Verifier::route_smart_v2_on() {
+    return route_smart_cfg().v2_on && route_smart_cfg().p.budget > 0.0f;
+}
+
+bool Verifier::update_warm_bitmap(const uint32_t* host_bits, size_t n_words) {
+#if defined(STRATA_GPU_METAL)
+    (void) host_bits; (void) n_words;
+    return false;
+#else
+    if (next_ != nullptr) (void) next_->update_warm_bitmap(host_bits, n_words);
+    if (rsm_warm_ == nullptr || host_bits == nullptr || n_words == 0 || rsm_warm_words_ == 0) return false;
+    const size_t n = std::min(n_words, rsm_warm_words_);
+    const OnDevice on(device_);
+    return cudaMemcpyAsync(rsm_warm_, host_bits, n * sizeof(uint32_t), cudaMemcpyHostToDevice, cs_) == cudaSuccess;
+#endif
 }
 
 

@@ -126,6 +126,10 @@ public:
     bool prepare(int T, bool& no_vram, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
+    /// Phase 2 SMART v2 (opt-in, STRATA_ROUTE_SMART_V2): upload OS page-cache warm bitmap
+    /// (n_layers * ceil(n_expert / 32) uint32s) into the fixed arena buffer without recapturing graphs.
+    bool update_warm_bitmap(const uint32_t* host_bits, size_t n_words);
+    static bool route_smart_v2_on();
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
     /// #879 GUARD: the first row of the last finished window (run, run_slot_rows, batch_poll, pl_finish) whose head
     /// logits held a NaN or an infinity, else -1; nonfinite_pos() is that row's position.  Every window graph
@@ -593,6 +597,8 @@ private:
     int device_ = -1;                    ///< the device `init` ran on: run/commit switch to it (layer split)
     unsigned long long* rr_stats_ = nullptr;   ///< STRATA_ROUTE_RESIDENT's counters on device_ (#1578); null: none
     unsigned long long* rsm_stats_ = nullptr;  ///< STRATA_ROUTE_SMART's counters on device_; null: none
+    uint32_t* rsm_warm_ = nullptr;             ///< STRATA_ROUTE_SMART_V2: per-layer warm bitmap in arena_
+    size_t rsm_warm_words_ = 0;
     std::atomic<bool> released_{false};  ///< #267: release_gpu_waits ran (maybe on the watchdog thread): no more windows
     bool all_resident_ = false;           ///< 100% of experts in [lb_, le_) resident in VRAM: zero-doorbell graph
     /// #871: the zero-doorbell graph plans from the device residency table alone, so it is only right while every

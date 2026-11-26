@@ -279,6 +279,15 @@ public:
     /// blob of (layers[i], experts[i]).  A source that reads a drive may merge neighbouring blobs into one request.
     /// Default: copy_blob one by one.
     virtual bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n);
+    /// Phase 2 opt-in (STRATA_PF_DIRECT_HYBRID=1): prefill stager reads page-cache-warm experts via mmap memcpy
+    /// and cold experts via O_DIRECT pread (full NVMe throughput, zero page-cache pollution, zero major faults).
+    virtual bool hybrid_direct_prefill() const { return false; }
+    virtual bool copy_blob_hybrid(int64_t layer, int64_t expert, uint8_t* dst) { return copy_blob(layer, expert, dst); }
+    /// Phase 2 opt-in (SMART v2): scan OS page-cache residency of all (layer, expert) pairs into a packed bitset
+    /// (ceil(n_layers * n_expert / 32) uint32_t words; bit 1 = warm in RAM/page-cache, 0 = cold on SSD).
+    virtual bool scan_warm_bitmap(uint32_t* bits, int64_t n_layers, int64_t n_expert) const {
+        (void) bits; (void) n_layers; (void) n_expert; return false;
+    }
     /// The `n` experts of `layer` the CPU is about to ask `blob` for, all at once: a source that reads a file may
     /// fetch them in parallel.  The bytes `blob` then returns are the same.  Default: nothing.
     virtual void prefetch(int64_t layer, const int64_t* experts, int64_t n) { (void) layer; (void) experts; (void) n; }
@@ -1003,6 +1012,9 @@ public:
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
     /// pp-opt, unbuffered: the file-tier blobs of the run in one read_direct batch (neighbours merged into one request)
     bool copy_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst, size_t n) override;
+    bool hybrid_direct_prefill() const override { return hybrid_pf_; }
+    bool copy_blob_hybrid(int64_t layer, int64_t expert, uint8_t* dst) override;
+    bool scan_warm_bitmap(uint32_t* bits, int64_t n_layers, int64_t n_expert) const override;
     /// CS-T: advances the assembled blobs' age (see staged_blob).
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     /// CS-T: the GGUF in place assembles the missed experts on `fetch_threads_` threads.
@@ -1335,7 +1347,10 @@ private:
     void* mapping_ = nullptr;
 #else
     int fd_ = -1;
+    int direct_prefill_fd_ = -1;
 #endif
+    bool hybrid_pf_ = false;
+    std::atomic<uint64_t> hybrid_warm_blobs_{0}, hybrid_direct_blobs_{0}, hybrid_direct_bytes_{0};
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)

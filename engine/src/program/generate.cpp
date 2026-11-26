@@ -3538,6 +3538,48 @@ static void prime_hw_queues() {
 }
 #endif
 
+// Phase 2 opt-in helpers (all default OFF):
+// STRATA_ADAPT_COLD_CAP=N: cap SSD-cold (tier_of == 2) swaps per adapt round while allowing RAM-warm swaps freely.
+static int adapt_cold_cap_env() {
+    static const int cap = [] {
+        const char* v = std::getenv("STRATA_ADAPT_COLD_CAP");
+        return (v != nullptr && v[0] != '\0') ? std::max(0, std::atoi(v)) : 0;
+    }();
+    return cap;
+}
+
+// STRATA_MTP_ADAPT="max_t[,min_p_warm[,chain_p_warm[,cold_cpu_thr[,min_p_cold]]]]" (or "1" for defaults):
+// Cache/miss-aware adaptive MTP speculative window width + early draft stop (100% exact verification).
+struct MtpAdaptCfg {
+    bool on = false;
+    int max_t = 6;
+    float min_p_warm = 0.45f;
+    float chain_p_warm = 0.30f;
+    float cold_cpu_thr = 1.35f;
+    float min_p_cold = 0.55f;
+};
+static const MtpAdaptCfg& mtp_adapt_cfg() {
+    static const MtpAdaptCfg cfg = [] {
+        MtpAdaptCfg c;
+        const char* v = std::getenv("STRATA_MTP_ADAPT");
+        if (v != nullptr && v[0] != '\0' && v[0] != '0') {
+            int mt = 6;
+            float mpw = 0.45f, cpw = 0.30f, cct = 1.35f, mpc = 0.55f;
+            const int n = std::sscanf(v, "%d,%f,%f,%f,%f", &mt, &mpw, &cpw, &cct, &mpc);
+            if (n >= 1 && mt >= 1) {
+                c.on = true;
+                c.max_t = (n == 1 && mt == 1) ? 6 : std::max(2, std::min(mt, 8));
+                c.min_p_warm = std::max(0.05f, std::min(mpw, 0.99f));
+                c.chain_p_warm = std::max(0.01f, std::min(cpw, 0.99f));
+                c.cold_cpu_thr = std::max(0.05f, cct);
+                c.min_p_cold = std::max(0.05f, std::min(mpc, 0.99f));
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 // STRATA_SPEC_PROB=1 with the default (pick) gate: a draft that fails the confidence gate is still a proposal attempt, and the
 // verifier gets the gated measure (core/gated_proposal.hpp).  That is exact only where the window choice cannot see a draw or a
 // timing that the next rounds draw again.  Where it cannot be kept, say why and return false: the caller keeps the older rule
@@ -15431,7 +15473,23 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (const int cold_cap = adapt_cold_cap_env(); cold_cap > 0 && !swaps.empty()) {
+                std::vector<Swap> kept;
+                kept.reserve((size_t) std::min<int>((int) swaps.size(), o.adapt_swaps));
+                int cold_used = 0;
+                for (const Swap& s : swaps) {
+                    if ((int) kept.size() >= o.adapt_swaps) break;
+                    const int tier = src.tier_of(s.layer, s.in);
+                    if (tier >= 2) {
+                        if (cold_used >= cold_cap) continue;
+                        ++cold_used;
+                    }
+                    kept.push_back(s);
+                }
+                swaps.swap(kept);
+            } else if ((int) swaps.size() > o.adapt_swaps) {
+                swaps.resize((size_t) o.adapt_swaps);
+            }
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -16472,6 +16530,11 @@ int main(int argc, char** argv) {
         static const bool draft_keep_off = std::getenv("STRATA_DRAFT_KEEP") != nullptr && std::atoi(std::getenv("STRATA_DRAFT_KEEP")) == 0;   // diagnostic: do not keep the idle drafter current
         int64_t draft_req_count = 0;
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+        const MtpAdaptCfg& mtp_adapt = mtp_adapt_cfg();
+        const bool mtp_adapt_on = !spec_cost && mtp_adapt.on && use_mtp;
+        float mtp_ema_cpu = 2.0f;
+        float mtp_chain_q = 1.0f;
+        int mtp_adapt_rows = 1;
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
@@ -16480,6 +16543,18 @@ int main(int argc, char** argv) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
                 chain_rows = chain_st.best_rows;
                 return k;
+            });
+        else if (mtp_adapt_on)
+            mtp.set_chain_rule([&](int idx, float pj) -> bool {
+                if (idx == 0) { mtp_chain_q = 1.0f; mtp_adapt_rows = 1; }
+                mtp_chain_q *= pj;
+                const bool warm = mtp_ema_cpu <= mtp_adapt.cold_cpu_thr;
+                const int eff_cap = std::min(S_mtp, warm ? mtp_adapt.max_t : std::min(mtp_adapt.max_t, 4));
+                const float p_thr = warm ? mtp_adapt.min_p_warm : mtp_adapt.min_p_cold;
+                const float q_thr = warm ? mtp_adapt.chain_p_warm : (mtp_adapt.min_p_cold * mtp_adapt.min_p_cold);
+                if (pj < p_thr || (idx > 0 && mtp_chain_q < q_thr)) return false;
+                if (idx + 2 <= eff_cap) mtp_adapt_rows = idx + 2;
+                return (idx + 2 < eff_cap);
             });
         policy.set_sizes(lookup_size_mask(o));
         // a layer split's hand-off buffers hold kVerifyNarrowT rows: its windows stay at that
@@ -21560,7 +21635,7 @@ int main(int argc, char** argv) {
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
             const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
                 gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && n_stages == 1 && !multi_gpu && drive.d.remote_count == 0,
-                                      o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || req_df2, S,
+                                      o.lookup_chain, o.adapt_swaps, req_pcie_frac != 0.0 || o.pcie_frac_auto, spec_cost || mtp_adapt_on || req_df2, S,
                                       req_spec_min_p);
             {   // aux_cpus=0|1: where the non-pool, non-host threads run for this request (-1 = the start-up --aux-cpus); moves
                 // threads only.  An enabled placement is swept at every request: it catches threads created since.
@@ -21776,6 +21851,14 @@ int main(int argc, char** argv) {
             }
             const double prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
             const double read_pass_ms = std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count();
+            std::vector<uint32_t> rsm_warm_bits;
+            auto refresh_rsm_warm = [&] {
+                if (!strata::core::Verifier::route_smart_v2_on()) return;
+                rsm_warm_bits.assign((size_t) g.n_layers * (size_t) ((g.n_expert + 31) / 32), 0u);
+                if (srcp->scan_warm_bitmap(rsm_warm_bits.data(), g.n_layers, g.n_expert))
+                    (void) ver.update_warm_bitmap(rsm_warm_bits.data(), rsm_warm_bits.size());
+            };
+            refresh_rsm_warm();
             std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
             std::fflush(stdout);
             // the verify windows: the first holds the last prompt token alone (STRATA_ADMIT_MERGE_FIRST: the prompt
@@ -22855,8 +22938,8 @@ int main(int argc, char** argv) {
                     {   // the window rule of this request's ACTIVE source (spec/window_rule.hpp), as in the CLI loop: the MTP chain's cost rule
                         // and probabilities do not govern DFlash2's candidates, though the MTP may stay loaded beside it
                         strata::spec::WindowRuleIn wr;
-                        wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                        wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
+                        wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = req_df2; wr.spec_cost = spec_cost || mtp_adapt_on; wr.first_window = first_window;
+                        wr.chain_rows = spec_cost ? chain_rows : mtp_adapt_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
                     }
@@ -23315,6 +23398,12 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+                    if (mtp_adapt_on && !initial_round && !merged) {
+                        const float cur_ce = (float) drive.d.experts / (float) std::max<int64_t>(1, g.n_layers);
+                        const float alpha = cur_ce > mtp_ema_cpu ? 0.40f : 0.25f;
+                        mtp_ema_cpu = (1.0f - alpha) * mtp_ema_cpu + alpha * cur_ce;
+                    }
+                    if (rounds > 0 && (rounds % 256) == 0) refresh_rsm_warm();
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
@@ -24941,7 +25030,23 @@ int main(int argc, char** argv) {
                 }
             }
             std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (const int cold_cap = adapt_cold_cap_env(); cold_cap > 0 && !swaps.empty()) {
+                std::vector<Swap> kept;
+                kept.reserve((size_t) std::min<int>((int) swaps.size(), o.adapt_swaps));
+                int cold_used = 0;
+                for (const Swap& s : swaps) {
+                    if ((int) kept.size() >= o.adapt_swaps) break;
+                    const int tier = src.tier_of(s.layer, s.in);
+                    if (tier >= 2) {
+                        if (cold_used >= cold_cap) continue;
+                        ++cold_used;
+                    }
+                    kept.push_back(s);
+                }
+                swaps.swap(kept);
+            } else if ((int) swaps.size() > o.adapt_swaps) {
+                swaps.resize((size_t) o.adapt_swaps);
+            }
             // this (non-serve) path refills CUDA0's cache only, so its copies back read CUDA0's cache too
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps,
                                       [&](int64_t) -> SwapHome { return {&xcache, adapt_stream, -1}; })) {
@@ -25024,6 +25129,11 @@ int main(int argc, char** argv) {
         // STRATA_SPEC_COST=1 (A/B arm, bench): the MTP window by expected tokens per ms at this machine's measured row costs
         // (DraftPolicy::keep_draft, step by step) instead of "draft probability >= --spec-min-p"
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();
+        const MtpAdaptCfg& mtp_adapt = mtp_adapt_cfg();
+        const bool mtp_adapt_on = !spec_cost && mtp_adapt.on && use_mtp;
+        float mtp_ema_cpu = 2.0f;
+        float mtp_chain_q = 1.0f;
+        int mtp_adapt_rows = 1;
         std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
         std::FILE* spec_trace = nullptr;
         if (const char* tf = std::getenv("STRATA_SPEC_TRACE"); tf != nullptr && tf[0] != '\0') spec_trace = std::fopen(tf, "w");
@@ -25041,7 +25151,7 @@ int main(int argc, char** argv) {
         const bool gated_proposal = use_mtp && mtp.prob() && strata::core::spec_gate_pick() &&
             gated_proposal_usable(o.pipeline_windows < 2 && o.batch == 0 && !multi_gpu && drive.d.remote_count == 0,
                                   o.lookup_chain, o.adapt_swaps, o.pcie_frac != 0.0 || o.pcie_frac_auto,
-                                  spec_cost || spec_uses_df2 || !t_cycle.empty() || o.spec_corrupt > 0, o.spec, o.spec_min_p);
+                                  spec_cost || mtp_adapt_on || spec_uses_df2 || !t_cycle.empty() || o.spec_corrupt > 0, o.spec, o.spec_min_p);
         if (gated_proposal && !follow.empty())
             std::fprintf(stderr, "strata generate: --spec-follow replaces outputs before acceptance (teacher-forced diagnostic, not sampling-law evidence)\n");
         strata::core::MtpDrafter::DraftResult generation;
@@ -25093,6 +25203,26 @@ int main(int argc, char** argv) {
                 chain_rows = chain_st.best_rows;
                 return k;
             });
+        else if (mtp_adapt_on)
+            mtp.set_chain_rule([&](int idx, float pj) -> bool {
+                if (idx == 0) { mtp_chain_q = 1.0f; mtp_adapt_rows = 1; }
+                mtp_chain_q *= pj;
+                const bool warm = mtp_ema_cpu <= mtp_adapt.cold_cpu_thr;
+                const int eff_cap = std::min(S_mtp, warm ? mtp_adapt.max_t : std::min(mtp_adapt.max_t, 4));
+                const float p_thr = warm ? mtp_adapt.min_p_warm : mtp_adapt.min_p_cold;
+                const float q_thr = warm ? mtp_adapt.chain_p_warm : (mtp_adapt.min_p_cold * mtp_adapt.min_p_cold);
+                if (pj < p_thr || (idx > 0 && mtp_chain_q < q_thr)) return false;
+                if (idx + 2 <= eff_cap) mtp_adapt_rows = idx + 2;
+                return (idx + 2 < eff_cap);
+            });
+        std::vector<uint32_t> rsm_warm_bits;
+        auto refresh_rsm_warm = [&] {
+            if (!strata::core::Verifier::route_smart_v2_on()) return;
+            rsm_warm_bits.assign((size_t) g.n_layers * (size_t) ((g.n_expert + 31) / 32), 0u);
+            if (srcp->scan_warm_bitmap(rsm_warm_bits.data(), g.n_layers, g.n_expert))
+                (void) ver.update_warm_bitmap(rsm_warm_bits.data(), rsm_warm_bits.size());
+        };
+        refresh_rsm_warm();
         policy.set_sizes(lookup_size_mask(o));
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
@@ -25231,8 +25361,8 @@ int main(int argc, char** argv) {
             {   // the window rule of the round's ACTIVE source (spec/window_rule.hpp): the MTP chain's cost rule and probabilities do not
                 // govern DFlash2's candidates, though the MTP may stay loaded beside it as the fallback (use_mtp)
                 strata::spec::WindowRuleIn wr;
-                wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost; wr.first_window = first_window;
-                wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
+                wr.use_mtp = use_mtp; wr.draft_on = draft_on; wr.df2_active = spec_uses_df2; wr.spec_cost = spec_cost || mtp_adapt_on; wr.first_window = first_window;
+                wr.chain_rows = spec_cost ? chain_rows : mtp_adapt_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = o.spec_min_p;
                 wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                 T = strata::spec::choose_window(wr);
             }
@@ -25427,6 +25557,12 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
+            if (mtp_adapt_on && !initial_round) {
+                const float cur_ce = (float) drive.d.experts / (float) std::max<int64_t>(1, g.n_layers);
+                const float alpha = cur_ce > mtp_ema_cpu ? 0.40f : 0.25f;
+                mtp_ema_cpu = (1.0f - alpha) * mtp_ema_cpu + alpha * cur_ce;
+            }
+            if (rounds > 0 && (rounds % 256) == 0) refresh_rsm_warm();
             if (gated_proposal && !initial_round) source_policy.observe_committed(from_sfx, from_sfx ? T : std::min(S_mtp, room), a, sfx_match);
             if (gated_proposal && !initial_round && timed_round)   // p has advanced: the window was p - a - 1 ..
                 source_policy.defer_cost(std::max<int64_t>(p - a - 2 + T, p + S_mtp), T, round_ms);

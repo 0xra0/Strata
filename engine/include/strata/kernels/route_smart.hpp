@@ -15,11 +15,17 @@
 namespace strata::kernels {
 
 struct RouteSmartParams {
-    float budget = 0.0f;      ///< cumulative per-token weighted perturbation budget sum(w[r]*(l[e]-l[f]))
-    float max_gap = 3.0f;     ///< hard cap on individual logit gap (l[e] - l[f])
-    int core_k = 2;           ///< top ranks [0..core_k-1] are strictly protected (never swapped)
-    int win_share = 1;        ///< 1: allow zero-extra-cost reuse of mandatory cold misses in the same window
-    int decode_only = 1;      ///< 1: apply only to decode windows (n_tok <= 8); 0: also prompt chunks
+    float budget = 0.0f;           ///< cumulative per-token weighted perturbation budget sum(w[r]*(l[e]-l[f]))
+    float max_gap = 3.0f;          ///< hard cap on individual logit gap (l[e] - l[f])
+    int core_k = 2;                ///< top ranks [0..core_k-1] are strictly protected (never swapped)
+    int win_share = 1;             ///< 1: allow zero-extra-cost reuse of mandatory cold misses in the same window
+    int decode_only = 1;           ///< 1: apply only to decode windows (n_tok <= 8); 0: also prompt chunks
+    // Phase 2 SMART v2 extensions (defaults preserve exact v1 behavior):
+    const uint32_t* warm_layer = nullptr; ///< optional 16xuint32 device bitset (bit e=1: RAM page-cache warm, 0: SSD cold)
+    float warm_cost_mult = 1.0f;          ///< cost multiplier for RAM-warm misses (>1 preserves warm misses for quality)
+    float cold_budget_mult = 1.0f;        ///< budget slack multiplier for SSD-cold misses (>1 targets SSD stalls)
+    float layer_mult = 1.0f;              ///< per-layer budget multiplier (<1 protects sensitive early/late layers)
+    float sens_gain = 0.0f;               ///< token-margin sensitivity adaptation strength (0 = disabled)
 };
 
 // stats layout (10 x uint64_t on device, optional nullptr):
