@@ -51,6 +51,16 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
                            void* stream);
 /// Tests: the int8-KV kernel on INT8 tensor cores (1), v2 (0), or as STRATA_PROMPT_ATTN_IMMA says (-1).
 void qsa_prompt_attn_set_imma(int on);
+/// V4 gfx1030 k8v4 prompt path (STRATA_QSA_RDNA2_PROMPT=1; default OFF).
+/// Tests override its flag with 0/1; -1 restores the startup environment.
+/// Two residual int8 query images introduce a bounded numerical difference;
+/// original K/V pools and per-query selections are unchanged.
+void qsa_prompt_attn_set_rdna2(int on);
+struct QsaPromptRdna2Resources {
+    int registers = 0, shared_bytes = 0, local_bytes = 0, max_threads = 0;
+};
+/// HIP gfx1030 only: compiler resource query for the V4 kernel, false elsewhere.
+bool qsa_prompt_attn_rdna2_resources(QsaPromptRdna2Resources& out);
 /// HIP: STRATA_HIP_WMMA asks for the matrix-core prompt attention (=1 or =auto) and this device is a gfx11 / gfx12 matrix-core part
 /// that has not switched it off after a failed launch.  The prompt path's 96-slot expert ring follows it.  False off HIP.
 bool qsa_prompt_attn_matrix_cores_requested();

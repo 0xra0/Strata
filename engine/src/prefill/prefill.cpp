@@ -2016,8 +2016,15 @@ void Prefill::release() {
     if (!impl_) return;
     impl_->lm_issue_worker.reset();
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
+    if (impl_->stager) impl_->stager->finish();
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
-    if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->copy) {
+        // Join and prove copy completion before releasing any source, destination,
+        // or event. Any failed final fence terminates without unsafe teardown;
+        // prior poison is not required to know that completion is unproven.
+        if (impl_->stager) (void) impl_->stager->synchronize_for_release(impl_->copy);
+        else (void) cudaStreamSynchronize(impl_->copy);
+    }
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamSynchronize(impl_->ple_copy);
     for (int i = 0; i < RING_MAX; ++i) {
@@ -5216,8 +5223,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         struct StagerDone {
             Stager* st;
-            ~StagerDone() { if (st) st->finish(); }
-        } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+            cudaStream_t copy;
+            ~StagerDone() { if (st) st->finish_with_failure_drain(copy); }
+        } chunk_stager_done{stream_all ? m.stager.get() : nullptr, m.copy};
         std::atomic<bool> a_failed{false};
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
@@ -7970,7 +7978,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                             m.stager->start(std::move(js));
                         }
-                        StagerDone stager_done{stream_all ? nullptr : m.stager.get()};
+                        StagerDone stager_done{stream_all ? nullptr : m.stager.get(), m.copy};
                         auto stage_one = [&](size_t j) -> bool {
                             const int32_t e = order[j];
                             const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
@@ -9851,8 +9859,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
     };
     struct StagerStop {
         Stager* st;
-        ~StagerStop() { if (st) st->finish(); }   // an early return in a layer's attention halves
-    } stager_stop{m.stager.get()};
+        cudaStream_t copy;
+        ~StagerStop() { if (st) st->finish_with_failure_drain(copy); } // also covers an attention-half early return
+    } stager_stop{m.stager.get(), m.copy};
     int64_t lm_streamed = 0, lm_resident = 0, lm_groups = 0, lm_supers = 0, lm_groups_f16 = 0, lm_groups_fz = 0;
     uint64_t lm_bytes = 0;
     // the MoE buffers' rows (Xq, GU, H, Hq, Dm): a group's most (STRATA_PF_GROUP_SCRATCH: the scratch's cap)
@@ -9938,10 +9947,20 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         struct StagerDone {
             Stager* st;
-            ~StagerDone() { if (st) st->finish(); }
-        } stager_done{m.stager.get()};
+            cudaStream_t copy;
+            ~StagerDone() { if (st) st->finish_with_failure_drain(copy); }
+        } stager_done{m.stager.get(), m.copy};
         const bool lm_async_stage = pf_p5_stage_on() && i8_l && m.src != nullptr && m.ring >= 2 * MMQ_GROUP;
-        const size_t lm_init_credit = (size_t) std::min<int>(m.ring, 3 * MMQ_GROUP);
+        // V4 opt-in: bound DMA lookahead by the number of device slots, not only
+        // host enqueue credits. Reusing a slot waits on its consumer event, so a
+        // smaller ring limits outstanding H2D traffic while preserving overlap.
+        static const int dma_ring_v4 = [] {
+            const char* v = std::getenv("STRATA_PF_V4_DMA_RING");
+            return v ? std::max(0, std::atoi(v)) : 0;
+        }();
+        const int lm_dma_ring = lm_async_stage && dma_ring_v4 > 0
+            ? std::clamp(dma_ring_v4, 2 * MMQ_GROUP, m.ring) : m.ring;
+        const size_t lm_init_credit = (size_t) std::min<int>(lm_dma_ring, 3 * MMQ_GROUP);
         std::vector<size_t> lm_stream_u;
         std::vector<int> lm_seq_of;
         std::mutex lm_mu;
@@ -10079,16 +10098,16 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         if (lm_async_stage) {
             lm_seq_of.assign(uniq.size(), -1);
             lm_stream_u.reserve(uniq.size());
-            const int sbase = m.lm_slot_cur % m.ring;
+            const int sbase = m.lm_slot_cur % lm_dma_ring;
             for (size_t ui = 0; ui < uniq.size(); ++ui) {
                 if (!resident(uniq[ui])) {
                     const int seq_i = (int) lm_stream_u.size();
-                    stage_of[ui] = (sbase + seq_i) % m.ring;
+                    stage_of[ui] = (sbase + seq_i) % lm_dma_ring;
                     lm_seq_of[ui] = seq_i;
                     lm_stream_u.push_back(ui);
                 }
             }
-            m.lm_slot_cur = (sbase + (int) lm_stream_u.size()) % m.ring;
+            m.lm_slot_cur = (sbase + (int) lm_stream_u.size()) % lm_dma_ring;
             lm_allow.store(lm_init_credit, std::memory_order_relaxed);
             if (!lm_stream_u.empty()) {
                 if (!m.lm_issue_worker) m.lm_issue_worker = std::make_unique<HandWorker>();
@@ -10215,7 +10234,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }();
         const bool group_lm = lm_group_env && !fz_l && !i8_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || i8_l || group_lm;
-        const int stage_n = lm_async_stage ? m.ring : std::min(m.ring, need_grp ? STAGE_GRP : STAGE);
+        const int stage_n = lm_async_stage ? lm_dma_ring : std::min(m.ring, need_grp ? STAGE_GRP : STAGE);
         const size_t ahead = (fz_l || i8_l) ? (size_t) std::max(1, stage_n - MMQ_GROUP - 1) : (size_t) std::max(1, stage_n - 1);
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
@@ -10549,6 +10568,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             ++lm_groups;
             ++gi;
             core::progress_beat();
+        }
+        // Join trailing prefetched jobs before accepting this layer. A final
+        // cudaEventSynchronize failure must not disappear at the next start().
+        const bool stager_ok = m.stager->finish_ok();
+        stager_done.st = nullptr;
+        if (!stager_ok) {
+            (void) m.stager->synchronize_for_recovery(m.copy);
+            err = m.stager->error_msg();
+            return false;
         }
         ms_experts += ms_since(th0);
         return true;

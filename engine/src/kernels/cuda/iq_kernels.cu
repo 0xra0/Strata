@@ -6783,6 +6783,16 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     }
 }
 
+// V4 compile-time token bound: no unused 4-token body in the TN=2/3 kernels,
+// and a single traversal rather than 4+tail at TN=5/6. Every actual entry is
+// still handled by the outer loop even if a caller's optional bound is too small.
+template<int TN, class Pass>
+__device__ __forceinline__ void exp_token_pass(int cn, Pass& pass) {
+    if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+    else if (cn == TN) pass(std::integral_constant<int, TN>{});
+    else exp_token_pass<TN - 1>(cn, pass);
+}
+
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
@@ -6937,6 +6947,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     }
                 };
                 if constexpr (TN == 1) pass8(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass8);
                 else switch (cn) {
                     case 1: pass8(std::integral_constant<int, 1>{}); break;
                     case 2: pass8(std::integral_constant<int, 2>{}); break;
@@ -6996,6 +7007,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     }
                 };
                 if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass16);
                 else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
@@ -7048,6 +7060,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                 }
             };
             if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+            else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass);
             else switch (cn) {
                 case 1: pass(std::integral_constant<int, 1>{}); break;
                 case 2: pass(std::integral_constant<int, 2>{}); break;
@@ -7195,6 +7208,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                     }
                 };
                 if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass16);
                 else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
@@ -7253,6 +7267,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                     }
                 };
                 if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass);
                 else switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
                     case 2: pass(std::integral_constant<int, 2>{}); break;
@@ -7310,7 +7325,7 @@ bool gfx1151_exp8(int dev) {
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 // Resource evidence for native_expert_parity's explicit mode override only; no query
 // occurs in the engine's environment-selected route or in a steady-state timed loop.
-template<int T, bool GU, int TN>
+template<int T, bool GU, int TN, int Partition = 0>
 void exp_decode_resources_once(size_t dynamic_bytes) {
 #if defined(__HIPCC__)
     if (g_exp_mode != 9 && g_exp_mode != 10) return;
@@ -7318,16 +7333,16 @@ void exp_decode_resources_once(size_t dynamic_bytes) {
     if (said) return;
     said = true;
     const void* kernel = [] {
-        if constexpr (GU) return reinterpret_cast<const void*>(native_gu_fused_kernel<T, true, TN>);
-        else return reinterpret_cast<const void*>(native_down_lds_kernel<T, true, TN>);
+        if constexpr (GU) return reinterpret_cast<const void*>(native_gu_fused_kernel<T, true, TN, Partition>);
+        else return reinterpret_cast<const void*>(native_down_lds_kernel<T, true, TN, Partition>);
     }();
     hipFuncAttributes attrs{};
     const int attr_error = (int) hipFuncGetAttributes(&attrs, kernel);
     int active = 0;
     const int occupancy_error = attr_error ? -1 : (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
         &active, kernel, 256, dynamic_bytes);
-    std::fprintf(stderr, "EXP decode %s type=%d TN=%d regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
-                 GU ? "GU" : "Down", T, TN, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes,
+    std::fprintf(stderr, "EXP decode %s type=%d TN=%d partition=%d regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
+                 GU ? "GU" : "Down", T, TN, Partition, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes,
                  dynamic_bytes, active, attr_error, occupancy_error);
 #else
     (void) dynamic_bytes;
@@ -7428,6 +7443,26 @@ const char* i8_device_gcn() {
     return names[dev];
 #else
     return "";
+#endif
+}
+// V4 multi-token kernels are measured only on exact gfx1030 Wave32 devices.
+// Cached per calling thread/device, queried only after the explicit opt-in.
+bool exp_mt_gfx1030_wave32() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached_on = false;
+    if (dev != cached_dev) {
+        cudaDeviceProp p{};
+        cached_on = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
+                    std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
+                    (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+        cached_dev = dev;
+    }
+    return cached_on;
+#else
+    return false;
 #endif
 }
 // TUNE-0216: the Volta rule of the int8 kernels (i8_expert_rule.hpp, i8_tile_two_blocks; the global grid of I8Smem GG) - on for a compute capability 7.0 card unless
@@ -8004,6 +8039,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            (L.d_type == 20 || L.d_type == 42);
     exp10 = em_requested == 10 && max_group_entries == 1 && exp10_pair &&
             std::strncmp(i8_device_gcn(), "gfx1030", 7) == 0;
+#endif
+    int exp_mt = 0;
+    bool exp_mt_partition = false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // Default OFF. Caller supplies a real maximum group width, never an average.
+    // The six-token tile avoids rereading weight rows for 4+tail; two/three-token
+    // specializations remove unused branches and reduce activation LDS.
+    if ((em_requested == 9 || em_requested == 10) && max_group_entries >= 2 && max_group_entries <= 6 &&
+        L.n_embd == 2560 && L.n_ff == 640 &&
+        (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22) &&
+        (L.d_type == 20 || L.d_type == 42)) {
+        const char* v = std::getenv("STRATA_EXP_RDNA2_MT");
+        if (v != nullptr && (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0) &&
+            exp_mt_gfx1030_wave32()) {
+            exp_mt = max_group_entries == 4 ? 0 : max_group_entries <= 3 ? max_group_entries : 6;
+            // Research mode 2 spends two extra launches to preserve TN4
+            // occupancy for <=4 actual entries in a wider verification window.
+            exp_mt_partition = exp_mt == 6 && std::strcmp(v, "2") == 0;
+        }
+    }
 #endif
     const int em0 = em_requested == 10 ? 9 : em_requested;
 #endif
