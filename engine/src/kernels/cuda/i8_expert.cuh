@@ -937,7 +937,7 @@ __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>
     }
 }
 
-template <int T, bool GU, bool R2 = false, bool Small = false, bool Single = false, bool Med = false, bool GG = false>
+template <int T, bool GU, bool R2 = false, bool Small = false, bool Single = false, bool Med = false, bool GG = false, bool Prefetch = false, bool Hoist = false>
 __global__ void __launch_bounds__(I8_NT)
 i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
@@ -1056,24 +1056,39 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         for (int i = 0; i < NR; ++i) acc[j][i] = 0.0f;
 
     uint32_t wraw[I8NR<T>], ar[9];
-    if constexpr (!Single) {
+    if constexpr (!Single || Prefetch) {
         load_w(0, wraw);
         load_a(0, ar);
-        store_w(0, 0, wraw);
-        store_a(0, ar);
-        __syncthreads();
+        if constexpr (!Single) {
+            store_w(0, 0, wraw);
+            store_a(0, ar);
+            __syncthreads();
+        }
     }
     const int ebase = TM * wave;
+    // TM15 specializes the whole K loop once per tile. Full tiles have no
+    // per-entry predicate in the unrolled dot loop; partial tiles retain every
+    // original guard. Single-buffer staging/barriers and FP order are unchanged.
+    auto stages = [&](auto full_tag) {
+    constexpr bool Full = decltype(full_tag)::value;
     for (int st = 0; st < ns; ++st) {
         const int b = Single ? 0 : st & 1;
         if constexpr (Single) {
             // All 256 threads stage the current 128 rows/entries. The previous
             // iteration's final barrier completed every LDS read before overwrite.
-            load_w(st, wraw);
-            load_a(st, ar);
+            if constexpr (!Prefetch) {
+                load_w(st, wraw);
+                load_a(st, ar);
+            }
             store_w(0, st, wraw);
             store_a(0, ar);
             __syncthreads();   // publish the entire stage to all eight waves
+            // V4 retains one LDS buffer and carries only next-stage compressed
+            // raw words in VGPRs across the dot loop. Defer decode until use so
+            // VMEM loads can overlap compute instead of forcing an early wait.
+            if constexpr (Prefetch) {
+                if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
+            }
         } else {
             if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ar); }
         }
@@ -1093,7 +1108,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
             }
 #pragma unroll
             for (int j = 0; j < TM; ++j) {
-                if (ebase + j < nv) {   // uniform per wave: no entry of this tile from here on otherwise
+                if (Full || ebase + j < nv) {   // Full is compile-time; tail remains uniform per wave
                 const int e = ebase + j;
                 const float ax = Db[blk * BM + e];
                 const uint4 a0 = *(const uint4*) (Ab + e * I8B_LD + blk * 8);
@@ -1122,6 +1137,21 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                     }
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
                 }
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+#if __has_builtin(__builtin_amdgcn_sched_barrier)
+                if constexpr (Full) {
+                    // Guard hoisting otherwise lets LLVM keep all sixteen
+                    // entries' LDS loads live (239-256 VGPRs in the first sweep).
+                    // Keep constant-index pairs as scheduling regions. The empty
+                    // asm constrains IR memory motion; sched_barrier constrains
+                    // backend motion. Neither is an ISA s_barrier/memory fence.
+                    if ((j & 1) == 1) {
+                        __asm__ __volatile__("" ::: "memory");
+                        __builtin_amdgcn_sched_barrier(0);
+                    }
+                }
+#endif
+#endif
             }}
         }
         if constexpr (!Single) {
@@ -1130,6 +1160,13 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         // Single: no wave may overwrite W/A/scales until every wave has read them.
         // Double: retain the original next-stage publication barrier.
         __syncthreads();
+    }
+    };
+    if constexpr (Hoist) {
+        if (nv == BM) stages(std::true_type{});
+        else stages(std::false_type{});
+    } else {
+        stages(std::false_type{});
     }
 
     if constexpr (GU) {
@@ -1229,20 +1266,20 @@ void i8_launch_tm(const I8Args& a, cudaStream_t s) {
     }
     i8_launch_tm_g<T, GU, TM, false, R2>(a, s);
 }
-template <int T, bool GU, bool R2 = false, bool Small = false, bool Single = false, bool Med = false, bool GG = false>
+template <int T, bool GU, bool R2 = false, bool Small = false, bool Single = false, bool Med = false, bool GG = false, bool Prefetch = false, bool Hoist = false>
 void i8b_launch(const I8Args& a, cudaStream_t s) {
     using SM = I8BSmem<T, R2, Small, Single, Med, GG>;
     constexpr size_t smem = SM::bytes;
 #if !defined(__HIPCC__)
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU, R2, Small, Single, Med, GG>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    if (smem > 48 * 1024) cudaFuncSetAttribute(i8b_kernel<T, GU, R2, Small, Single, Med, GG, Prefetch, Hoist>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
 #endif
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / (SM::BW / 2) : a.L.n_embd / SM::BW));
     if constexpr (GU)
-        i8b_kernel<T, true, R2, Small, Single, Med, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+        i8b_kernel<T, true, R2, Small, Single, Med, GG, Prefetch, Hoist><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
     else
-        i8b_kernel<T, false, R2, Small, Single, Med, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
-    constexpr int code = Med ? (Single ? 12 : 11) : Single ? (GG ? 13 : 10) : Small ? 9 : 8;
-    i8_note_launch(GU, code, smem, reinterpret_cast<const void*>(i8b_kernel<T, GU, R2, Small, Single, Med, GG>));
+        i8b_kernel<T, false, R2, Small, Single, Med, GG, Prefetch, Hoist><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_dst, a.hq, nullptr, a.out, a.L, a.bisect);
+    constexpr int code = Hoist ? 15 : Prefetch ? 14 : Med ? (Single ? 12 : 11) : Single ? (GG ? 13 : 10) : Small ? 9 : 8;
+    i8_note_launch(GU, code, smem, reinterpret_cast<const void*>(i8b_kernel<T, GU, R2, Small, Single, Med, GG, Prefetch, Hoist>));
 }
 // shared memory of the instances of a gate/up and a down type for tile code tm (2, 3, 4: rows of 16 entries; 8: variant B), and the device's limit per block
 template <int T>
@@ -1318,6 +1355,8 @@ void i8_launch_variant(int tm, const I8Args& a, cudaStream_t s) {
         if (tm == 11) { i8b_launch<T, GU, R2, false, false, true>(a, s); return; }
         if (tm == 12) { i8b_launch<T, GU, R2, false, true, true, GU && T == 22>(a, s); return; }
         if (tm == 13) { i8b_launch<T, GU, R2, false, true, false, GU && T == 22>(a, s); return; }
+        if (tm == 14) { i8b_launch<T, GU, R2, false, true, false, GU && T == 22, true>(a, s); return; }
+        if (tm == 15) { i8b_launch<T, GU, R2, false, true, false, GU && T == 22, false, true>(a, s); return; }
     }
 #endif
     if constexpr (i8_tile8_type(T)) {

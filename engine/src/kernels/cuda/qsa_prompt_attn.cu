@@ -2373,6 +2373,8 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 }
 #endif
 
+#include "qsa_prompt_rdna2_v4.inc"
+
 int g_pa_imma = -1;   // STRATA_PROMPT_ATTN_IMMA: -1 not read yet; qsa_prompt_attn_set_imma (tests) overrides it
 }  // namespace
 
@@ -2430,6 +2432,28 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
 #endif
 }
 void qsa_prompt_attn_set_imma(int on) { g_pa_imma = on < 0 ? -1 : (on ? 1 : 0); }
+void qsa_prompt_attn_set_rdna2(int on) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    g_qsa_r4_override.store(on < 0 ? -1 : (on ? 1 : 0), std::memory_order_relaxed);
+#else
+    (void) on;
+#endif
+}
+bool qsa_prompt_attn_rdna2_resources(QsaPromptRdna2Resources& out) {
+    out = {};
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!qsa_r4_device()) return false;
+    hipFuncAttributes a{};
+    if (hipFuncGetAttributes(&a, reinterpret_cast<const void*>(qsa_prompt_rdna2_v4_kernel)) != hipSuccess) return false;
+    out.registers = a.numRegs;
+    out.shared_bytes = (int) a.sharedSizeBytes;
+    out.local_bytes = (int) a.localSizeBytes;
+    out.max_threads = a.maxThreadsPerBlock;
+    return true;
+#else
+    return false;
+#endif
+}
 bool qsa_prompt_attn_matrix_cores_requested() {
 #if defined(__HIPCC__)
     int dev = 0;
@@ -2471,6 +2495,9 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (qsa_r4_launch(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)) return true;
+#endif
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
         // no cp.async, so it runs the v1 kernel (launch<1>, same accuracy, another summation order).  An older card

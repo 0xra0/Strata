@@ -1970,6 +1970,13 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 
 }  // namespace
 
+// V4's RDNA2-only diagnostic API: SYCL keeps its existing attention dispatch.
+void qsa_prompt_attn_set_rdna2(int) {}
+bool qsa_prompt_attn_rdna2_resources(QsaPromptRdna2Resources& out) {
+    out = {};
+    return false;
+}
+
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;

@@ -70,6 +70,9 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 /// one-block-per-head kernel under STRATA_GDN_REC_HEADS), 1 = four lanes per column (no barrier per token) + the grid-stride norm, 2 = the
 /// one-block-per-head kernel (its fused norm rounds differently).  0 and 1 give the same bits.  On HIP, 0 and 1 run the opt-in
 /// chunked WMMA recurrence instead (gfx11, STRATA_GDN_CHUNKED=1, 64 tokens and more: other bits, see docs/AMD_HIP.md).
+/// HIP gfx1030 research: 8 = FP32 chunk WY, 9 = fdot2 chunk WY, 10 = reassociated FP32 serial recurrence;
+/// STRATA_GDN_RDNA2_WY=1/2/3 selects the same paths through gdn_recurrence (default 0, T >= 16).
+/// HIP diagnostic 11 = exact DPP8 + NOY norm, matching the P5 baseline without its final FP32 scratch write.
 /// SYCL only: 6 = the Xe sub-group recurrence (16-lane sub-groups, one barrier per token) + the norm kernel, the same
 /// bits as 0 on an Arc A770; gdn_recurrence takes it by default on Alchemist (STRATA_GDN_XE=0 off, =1 any Intel GPU).
 void gdn_recurrence_variant(int variant, float* state, const float* h, const float* gate, const float* beta,

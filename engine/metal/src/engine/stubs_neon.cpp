@@ -13,10 +13,18 @@
 
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/route_smart.hpp"
+#include "strata/kernels/qsa_prompt_attn.hpp"
 
 namespace strata::metal_engine { void missing(const char* name); }
 
 namespace strata::kernels {
+
+// V4 diagnostic controls are inert on Metal; production stays on its own path.
+void qsa_prompt_attn_set_rdna2(int) {}
+bool qsa_prompt_attn_rdna2_resources(QsaPromptRdna2Resources& out) {
+    out = {};
+    return false;
+}
 
 void route_smart_top10(const float*, const int32_t*, int32_t*, float*, int,
                        const RouteSmartParams&, unsigned long long*, void*) {

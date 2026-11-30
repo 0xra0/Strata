@@ -6483,16 +6483,26 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     }
 }
 
+// V4 compile-time token bound: no unused 4-token body in the TN=2/3 kernels,
+// and a single traversal rather than 4+tail at TN=5/6. Every actual entry is
+// still handled by the outer loop even if a caller's optional bound is too small.
+template<int TN, class Pass>
+__device__ __forceinline__ void exp_token_pass(int cn, Pass& pass) {
+    if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+    else if (cn == TN) pass(std::integral_constant<int, TN>{});
+    else exp_token_pass<TN - 1>(cn, pass);
+}
+
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, bool RDNA2 = false, int TN = LDS_NT>
+template<int TD, bool RDNA2 = false, int TN = LDS_NT, int Partition = 0>
 __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
-    static_assert(TN == 1 || TN == LDS_NT, "decode token tile must be one or the original width");
+    static_assert(TN >= 1 && TN <= 6, "decode token tile must fit the six-token verification window");
     using F = Fmt<TD>;
     constexpr bool kStageSplit = (TD == 18 || TD == 21 || (RDNA2 && TD == 42));
     constexpr int kGridN = (TD == 21) ? (RDNA2 ? 512 : 1024) : (TD == 18) ? (RDNA2 ? 256 : 512) : 1;
@@ -6502,6 +6512,11 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
+    // MT=2 partitions actual device group sizes, without host readback. The
+    // return is uniform and precedes all barriers/weight loads. Separate kernels
+    // allow small groups to retain TN4 register/LDS occupancy.
+    if constexpr (Partition == 1) { if (e1 - e0 > 4) return; }
+    if constexpr (Partition == 2) { if (e1 - e0 <= 4) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (TD == 18) {
         sgrid[tid] = iq3xxs_grid[tid];
@@ -6614,6 +6629,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                     }
                 };
                 if constexpr (TN == 1) pass8(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass8);
                 else switch (cn) {
                     case 1: pass8(std::integral_constant<int, 1>{}); break;
                     case 2: pass8(std::integral_constant<int, 2>{}); break;
@@ -6673,6 +6689,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                     }
                 };
                 if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass16);
                 else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
@@ -6725,6 +6742,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                 }
             };
             if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+            else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass);
             else switch (cn) {
                 case 1: pass(std::integral_constant<int, 1>{}); break;
                 case 2: pass(std::integral_constant<int, 2>{}); break;
@@ -6741,14 +6759,14 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-template<int TG, bool RDNA2 = false, int TN = LDS_NT>
+template<int TG, bool RDNA2 = false, int TN = LDS_NT, int Partition = 0>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
                                                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                               block_q8_1* __restrict__ hq) {
-    static_assert(TN == 1 || TN == LDS_NT, "decode token tile must be one or the original width");
+    static_assert(TN >= 1 && TN <= 6, "decode token tile must fit the six-token verification window");
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     // TG == 18 (IQ3_XXS): 256 grid (+ 256 sign masks when !RDNA2); TG == 21 (IQ3_S): 512 grid (+ 512 sign masks when !RDNA2).
@@ -6762,6 +6780,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e0 >= e1) return;
+    if constexpr (Partition == 1) { if (e1 - e0 > 4) return; }
+    if constexpr (Partition == 2) { if (e1 - e0 <= 4) return; }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     if constexpr (kHasGrid) {
         const GT* gsrc = GridOf<TG>::src();
@@ -6820,6 +6840,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                     }
                 };
                 if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass16);
                 else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
@@ -6874,6 +6895,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                     }
                 };
                 if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+                else if constexpr (TN != LDS_NT) exp_token_pass<TN>(cn, pass);
                 else switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
                     case 2: pass(std::integral_constant<int, 2>{}); break;
@@ -6926,7 +6948,7 @@ bool gfx1151_exp8(int dev) {
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
 // Resource evidence for native_expert_parity's explicit mode override only; no query
 // occurs in the engine's environment-selected route or in a steady-state timed loop.
-template<int T, bool GU, int TN>
+template<int T, bool GU, int TN, int Partition = 0>
 void exp_decode_resources_once(size_t dynamic_bytes) {
 #if defined(__HIPCC__)
     if (g_exp_mode != 9 && g_exp_mode != 10) return;
@@ -6934,16 +6956,16 @@ void exp_decode_resources_once(size_t dynamic_bytes) {
     if (said) return;
     said = true;
     const void* kernel = [] {
-        if constexpr (GU) return reinterpret_cast<const void*>(native_gu_fused_kernel<T, true, TN>);
-        else return reinterpret_cast<const void*>(native_down_lds_kernel<T, true, TN>);
+        if constexpr (GU) return reinterpret_cast<const void*>(native_gu_fused_kernel<T, true, TN, Partition>);
+        else return reinterpret_cast<const void*>(native_down_lds_kernel<T, true, TN, Partition>);
     }();
     hipFuncAttributes attrs{};
     const int attr_error = (int) hipFuncGetAttributes(&attrs, kernel);
     int active = 0;
     const int occupancy_error = attr_error ? -1 : (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
         &active, kernel, 256, dynamic_bytes);
-    std::fprintf(stderr, "EXP decode %s type=%d TN=%d regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
-                 GU ? "GU" : "Down", T, TN, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes,
+    std::fprintf(stderr, "EXP decode %s type=%d TN=%d partition=%d regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
+                 GU ? "GU" : "Down", T, TN, Partition, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes,
                  dynamic_bytes, active, attr_error, occupancy_error);
 #else
     (void) dynamic_bytes;
@@ -7043,6 +7065,26 @@ const char* i8_device_gcn() {
     return names[dev];
 #else
     return "";
+#endif
+}
+// V4 multi-token kernels are measured only on exact gfx1030 Wave32 devices.
+// Cached per calling thread/device, queried only after the explicit opt-in.
+bool exp_mt_gfx1030_wave32() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached_on = false;
+    if (dev != cached_dev) {
+        cudaDeviceProp p{};
+        cached_on = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
+                    std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
+                    (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+        cached_dev = dev;
+    }
+    return cached_on;
+#else
+    return false;
 #endif
 }
 // TUNE-0216: the Volta rule of the int8 kernels (i8_expert_rule.hpp, i8_tile_two_blocks; the global grid of I8Smem GG) - on for a compute capability 7.0 card unless
@@ -7267,6 +7309,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
                           (L.d_type == 20 || L.d_type == 42);
     const char* const p5_env = std::getenv("STRATA_I8_RDNA2_P5");
     const bool p5_on = p5_env != nullptr && std::strcmp(p5_env, "1") == 0;
+    const char* const v4_env = std::getenv("STRATA_I8_RDNA2_V4");
+    const bool v4_on = v4_env != nullptr && std::strcmp(v4_env, "1") == 0;
     if (rdna2_device && p5_types && b_ok) {
         const size_t med_db_smem = L.gu_type == 16 ? I8BSmem<16, false, false, false, true>::bytes :
                                    L.gu_type == 17 ? I8BSmem<17, false, false, false, true>::bytes :
@@ -7283,7 +7327,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
                                    L.gu_type == 18 ? I8BSmem<18, false, false, true>::bytes :
                                    L.gu_type == 21 ? I8BSmem<21, false, false, true>::bytes :
                                                      I8BSmem<22, false, false, true, false, true>::bytes;
-        if (requested_tm == 11 && med_db_smem <= smem_limit) {
+        if (requested_tm == 14 && big_sb_smem <= smem_limit) {
+            tm = 14;   // diagnostic raw-register prefetch: neutral/regressive in first V4 sweep
+        } else if ((requested_tm == 15 || (v4_on && !tm_set && avg >= 128)) && big_sb_smem <= smem_limit) {
+            tm = 15;   // V4 hoists the full-tile predicate out of the entire K loop
+        } else if (requested_tm == 11 && med_db_smem <= smem_limit) {
             tm = 11;
         } else if (requested_tm == 12 && med_sb_smem <= smem_limit) {
             tm = 12;
@@ -7299,7 +7347,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         }
     }
 #endif
-    const int bm = (tm == 8 || tm == 10 || tm == 13) ? 128 : (tm == 5 || tm == 9 || tm == 11 || tm == 12) ? 64 : 16 * tm;
+    const int bm = (tm == 8 || tm == 10 || tm == 13 || tm == 14 || tm == 15) ? 128 : (tm == 5 || tm == 9 || tm == 11 || tm == 12) ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
@@ -7494,6 +7542,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     exp10 = em_requested == 10 && max_group_entries == 1 && exp10_pair &&
             std::strncmp(i8_device_gcn(), "gfx1030", 7) == 0;
 #endif
+    int exp_mt = 0;
+    bool exp_mt_partition = false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // Default OFF. Caller supplies a real maximum group width, never an average.
+    // The six-token tile avoids rereading weight rows for 4+tail; two/three-token
+    // specializations remove unused branches and reduce activation LDS.
+    if ((em_requested == 9 || em_requested == 10) && max_group_entries >= 2 && max_group_entries <= 6 &&
+        L.n_embd == 2560 && L.n_ff == 640 &&
+        (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22) &&
+        (L.d_type == 20 || L.d_type == 42)) {
+        const char* v = std::getenv("STRATA_EXP_RDNA2_MT");
+        if (v != nullptr && (std::strcmp(v, "1") == 0 || std::strcmp(v, "2") == 0) &&
+            exp_mt_gfx1030_wave32()) {
+            exp_mt = max_group_entries == 4 ? 0 : max_group_entries <= 3 ? max_group_entries : 6;
+            // Research mode 2 spends two extra launches to preserve TN4
+            // occupancy for <=4 actual entries in a wider verification window.
+            exp_mt_partition = exp_mt == 6 && std::strcmp(v, "2") == 0;
+        }
+    }
+#endif
     const int em0 = em_requested == 10 ? 9 : em_requested;
 #endif
 #if STRATA_EXP_LAYOUTS
@@ -7509,8 +7577,25 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const bool single = exp10 && (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22);
-        const size_t sh = (size_t) (single ? 1 : LDS_NT) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        if (single) {
+        const size_t sh = (size_t) (single ? 1 : exp_mt ? exp_mt : LDS_NT) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        if (exp_mt) {
+            const auto launch_mt = [&](auto ntc, auto partition) {
+                constexpr int NT = decltype(ntc)::value, Part = decltype(partition)::value;
+                const size_t mt_sh = (size_t) NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+#define STRATA_GU_MT(T) case T: exp_decode_resources_once<T, true, NT, Part>(mt_sh); \
+                native_gu_fused_kernel<T, true, NT, Part><<<gl, 256, mt_sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break
+                switch (L.gu_type) {
+                    STRATA_GU_MT(16); STRATA_GU_MT(17); STRATA_GU_MT(18); STRATA_GU_MT(21); STRATA_GU_MT(22);
+                }
+#undef STRATA_GU_MT
+            };
+            if (exp_mt_partition) {
+                launch_mt(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+                launch_mt(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
+            } else if (exp_mt == 2) launch_mt(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
+            else if (exp_mt == 3) launch_mt(std::integral_constant<int, 3>{}, std::integral_constant<int, 0>{});
+            else launch_mt(std::integral_constant<int, 6>{}, std::integral_constant<int, 0>{});
+        } else if (single) {
             switch (L.gu_type) {
                 case 18:
                     exp_decode_resources_once<18, true, 1>(sh);
@@ -7705,8 +7790,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     if ((em0d == 7 || em0d == 8 || em0d == 9) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const bool single = exp10 && (L.d_type == 20 || L.d_type == 42);
-        const size_t sh = (size_t) (single ? 1 : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-        if (single) {
+        const size_t sh = (size_t) (single ? 1 : exp_mt ? exp_mt : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        if (exp_mt) {
+            const auto launch_mt = [&](auto ntc, auto partition) {
+                constexpr int NT = decltype(ntc)::value, Part = decltype(partition)::value;
+                const size_t mt_sh = (size_t) NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+                if (L.d_type == 20) {
+                    exp_decode_resources_once<20, false, NT, Part>(mt_sh);
+                    native_down_lds_kernel<20, true, NT, Part><<<gl, 256, mt_sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                } else {
+                    exp_decode_resources_once<42, false, NT, Part>(mt_sh);
+                    native_down_lds_kernel<42, true, NT, Part><<<gl, 256, mt_sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                }
+            };
+            if (exp_mt_partition) {
+                launch_mt(std::integral_constant<int, 4>{}, std::integral_constant<int, 1>{});
+                launch_mt(std::integral_constant<int, 6>{}, std::integral_constant<int, 2>{});
+            } else if (exp_mt == 2) launch_mt(std::integral_constant<int, 2>{}, std::integral_constant<int, 0>{});
+            else if (exp_mt == 3) launch_mt(std::integral_constant<int, 3>{}, std::integral_constant<int, 0>{});
+            else launch_mt(std::integral_constant<int, 6>{}, std::integral_constant<int, 0>{});
+        } else if (single) {
             if (L.d_type == 20) {
                 exp_decode_resources_once<20, false, 1>(sh);
                 native_down_lds_kernel<20, true, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 #include "strata/core/geometry.hpp"
 
@@ -1830,6 +1831,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
 }
 
 #include "gdn_rdna2_exact.inc"
+#include "gdn_rdna2_v4.inc"
+#include "gdn_rdna2_reassoc_v4.inc"
 
 // gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows: the old kernel launched a 128-thread
 // block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
@@ -3110,6 +3113,22 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
 #if defined(__HIPCC__)
+    // V4 gfx1030: zero-allocation, default OFF. Variants 8/9/10 force modes 1/2/3.
+    const int v4_mode = variant >= 8 && variant <= 10 ? variant - 7 :
+        ((variant == 0 || variant == 1) ? gdn_r2wy_mode() : 0);
+    if (v4_mode == 3 && !serial && with_out && T >= 16 && S == 128 && y && y16 && gdn_r2wy_arch()) {
+        gdn_rec_quad2c_reassoc_kernel<8><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+        gdn_out_norm_loop_kernel<false><<<(unsigned) std::min<int64_t>(T * HV, 4096), S, 0, (cudaStream_t) stream>>>(
+            z, gamma, eps, y, y16, T * HV, ld16);
+        check("gdn_recurrence (RDNA2 reassociated)");
+        return;
+    }
+    if (v4_mode && !serial && with_out &&
+        gdn_r2wy_run(v4_mode, state, h, gate, beta, z, gamma, eps, y, y16, T, (cudaStream_t)stream, ld16)) {
+        check("gdn_recurrence (RDNA2 WY)");
+        return;
+    }
+    if (variant >= 8 && variant <= 10) variant = 1; // short/unsupported shape: ordinary HEAD recurrence
     if (variant == 0 || variant == 1) {
         // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
         // a shorter chunk or another part takes the kernels below)
@@ -3130,9 +3149,9 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         }
         return;
     }
-    if (variant >= 4 && variant <= 7) {   // diagnostics: PP, C2, and exact gfx1030 DPP4 / DPP8 + the norm
+    if ((variant >= 4 && variant <= 7) || variant == 11) {   // 11: exact DPP8 with production NOY norm
         if (T > 0) {
-            if (variant == 7)
+            if (variant == 7 || variant == 11)
                 gdn_rec_quad2c_dpp_kernel<8><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
             else if (variant == 6)
                 gdn_rec_quad2c_dpp_kernel<4><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
@@ -3140,7 +3159,10 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
             else
                 gdn_rec_quad_pp_kernel<<<HV * (S / QCB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
-            if (with_out)
+            if (with_out && variant == 11)
+                gdn_out_norm_loop_kernel<false><<<(unsigned) std::min<int64_t>(T * HV, 4096), S, 0, (cudaStream_t) stream>>>(
+                    z, gamma, eps, y, y16, T * HV, ld16);
+            else if (with_out)
                 gdn_out_norm_loop_kernel<true><<<(unsigned) std::min<int64_t>(T * HV, 4096), S, 0, (cudaStream_t) stream>>>(
                     z, gamma, eps, y, y16, T * HV, ld16);
         }

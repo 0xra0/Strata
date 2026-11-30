@@ -6643,7 +6643,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -9126,13 +9126,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6953,
+     "line": 6975,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6999,
+     "line": 7021,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9200,6 +9200,61 @@
    "status": "opt-in",
    "owner": "kernels/native_grouped_parity.cpp",
    "note": "[reviewed] Users run STRATA_EXP_MODE=8 on sm_75; mode 4 measured slower; documented tuning mode. [_issues_dump/2197.md:564] V3 mode 10 is opt-in and preserves the existing mode-9 accuracy contract: gfx1030 singleton specialization only for gate/up types 18/21/22 and down types 20/42 when the caller supplies max_group_entries=1. Unknown/larger bounds and unsupported pairs use the existing fallback. Verify and MTP supply real token bounds; capacity is never treated as the active count. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_EXP_RDNA2_MT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/native_expert_parity.cpp",
+     "line": 644,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7555,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_expert_parity.cpp",
+     "line": 650
+    },
+    {
+     "file": "engine/src/kernels/native_expert_parity.cpp",
+     "line": 652
+    },
+    {
+     "file": "engine/src/kernels/native_expert_parity.cpp",
+     "line": 653
+    },
+    {
+     "file": "engine/src/kernels/native_expert_parity.cpp",
+     "line": 659
+    },
+    {
+     "file": "engine/src/kernels/native_expert_parity.cpp",
+     "line": 661
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v4",
+   "note": "V4 research, default OFF. Literal 1 enables combined token blocking; literal 2 additionally partitions mixed device-side group counts. Requires exact gfx1030 Wave32, eligible expert modes 9/10, n_embd=2560, n_ff=640, gate-up types 16/17/18/21/22 and down types 20/42, plus existing fused-gate-up/layout/Hadamard guards. The caller supplies the real max_group_entries bound: 2/3 use matching token blocks in both modes; bound 4 and unsupported bounds retain baseline. For bounds 5/6, mode 1 uses a six-token block; mode 2 launches a four-token kernel for actual device groups with <=4 entries and a six-token kernel for groups with >4 entries, per gate-up and down (four launches total), with no host readback or capacity heuristic. The device loops still process all entries under an overly small bound. Intended for DFlash2/MTP verification windows; compare arithmetic error and throughput. See REPORT_V4_STRATA.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -11035,14 +11090,14 @@
    "reads": [
     {
      "file": "engine/src/prefill/kernels.cu",
-     "line": 3155,
+     "line": 3177,
      "backend": "hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -11057,6 +11112,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "V3 research, default OFF. Literal 1 selects exact DPP recurrence with four-token staging; literal 2 selects eight-token staging. Requires gfx1030 Wave32, existing STRATA_GDN_HEAD=1 and no serial-head override. Other values retain existing PP dispatch. Preserves the original state/FP32/FP16 arithmetic contract. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_RDNA2_WY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gdn_rdna2_v4.inc",
+     "line": 225,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v4",
+   "note": "V4 research, default OFF. Literal 1 selects chunk-16 WY recurrence with FP32 products; literal 2 uses packed FP16 fdot2 products for the scan; literal 3 selects tile-8 serial recurrence with reassociated output a*(q dot S_old)+(q dot k)*delta. Requires gfx1030 Wave32, S=128, T>=16, output enabled, no serial-head override, existing scratch and FP16 output; WY modes also require supported head grouping. Mode 3 preserves baseline FP32 state FMA and k dot S reduction order, changes only output association and the q dot k reduction, and uses the standard FP32 norm then FP16 output without an extra rounding stage. Modes 1/2 change state/output association; mode 2 also rounds scan product inputs. Other values/shapes retain existing dispatch. Compare numerical error and held-out model quality before adoption. See REPORT_V4_STRATA.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -16321,15 +16404,23 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7309,
+     "line": 7357,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
    ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
    "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 8
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 122
+    },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
      "line": 265
@@ -16525,15 +16616,23 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7259,
+     "line": 7301,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
-   "code_default": null,
+   "default_state": "off",
+   "code_default": "0",
    "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 9
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 123
+    },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
      "line": 386
@@ -16568,7 +16667,7 @@
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 886
+     "line": 888
     }
    ],
    "engine_defaults": [],
@@ -16584,6 +16683,67 @@
    "status": "research",
    "owner": "strata-v3",
    "note": "V3 research, default OFF; only literal 1 enables it. On eligible gfx1030/gfx1031/gfx1032, changes an already-resolved tile-8 OWN-I8 call to the exact 128x128 single-LDS-buffer kernel only for IQ3_XXS/IQ3_S gate-up and IQ4_NL/Q2_0 down. Smaller tiles, unsupported types and shared-memory fallbacks stay unchanged. STRATA_I8_TM=10 is the diagnostic selector. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_I8_RDNA2_V4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7312,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 11
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 27
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 30
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 86
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 111
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 144
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 152
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 210
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v4",
+   "note": "V4 research, default OFF; only literal 1 enables automatic OWN-I8 tile 15 when no explicit STRATA_I8_TM is set and the tile-selection average cap_entries/cap_groups is at least 128. Requires HIP RDNA2 gfx1030/gfx1031/gfx1032, gate-up type 16/17/18/21/22, down type 20/42, n_embd divisible by 128, n_ff divisible by 64, and actual single-buffer LDS within the device/diagnostic shared-memory limit. Tile 15 selects the full 128-row specialization once outside the K loop, hoisting per-entry predicates from sdot4; tail tiles keep the guarded specialization and single-buffer staging/FP order is unchanged. STRATA_I8_TM=15 is the diagnostic selector; tile 14 raw register prefetch remains explicit-only. Smaller groups and unsupported shapes retain existing dispatch. See REPORT_V4_STRATA.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -16704,15 +16864,31 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7224,
+     "line": 7266,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 7
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 54
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 69
+    },
+    {
+     "file": "engine/src/kernels/native_i8_v4_bench.inc",
+     "line": 121
+    },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
      "line": 206
@@ -16834,7 +17010,7 @@
    "last_date": "2026-11-27",
    "status": "research",
    "owner": "kernels",
-   "note": "Research OWN-I8 tile selection; unset/0=auto, ordinary values keep existing behavior. Value 8 selects the 128x128 tile. V3 value 9 is the rejected 64x64 diagnostic for eligible RDNA2 IQ3_XXS/IQ3_S plus Q2_0/IQ4_NL: exact but slower. Value 10 is the exact 128x128 single-buffer diagnostic for the same types. Both pass through ordinary tile-8 normalization and shared-memory fallback; they do not force unsupported layouts. STRATA_I8_RDNA2_SINGLE=1 is the default-OFF production opt-in for already-selected tile-8 calls. See reports/v3/VALIDATION_SAFETY.md.",
+   "note": "Research OWN-I8 tile selection; unset/0=auto, ordinary values keep existing behavior. Value 8 selects the 128x128 tile. V3 value 9 is the rejected 64x64 diagnostic for eligible RDNA2 IQ3_XXS/IQ3_S plus Q2_0/IQ4_NL: exact but slower. Value 10 is the exact 128x128 single-buffer diagnostic for the same types. Both pass through ordinary tile-8 normalization and shared-memory fallback; they do not force unsupported layouts. STRATA_I8_RDNA2_SINGLE=1 is the default-OFF production opt-in for already-selected tile-8 calls. V4 value 14 retains the raw register-prefetched single-LDS diagnostic. Value 15 selects full-tile predicate hoisting outside the K loop, with guarded tails and unchanged single-buffer staging/FP order. Both retain eligible RDNA2 layouts/types and shared-memory limits; STRATA_I8_RDNA2_V4=1 automatically selects tile 15 for cap_entries/cap_groups>=128. See reports/v3/VALIDATION_SAFETY.md and REPORT_V4_STRATA.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -19319,7 +19495,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -26003,7 +26179,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -26036,7 +26212,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -33667,6 +33843,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_V4_DMA_RING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 8605,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v4",
+   "note": "V4 research, default OFF. Parsed with atoi; unset/0/nonpositive values disable the extra cap, and nonnumeric text such as off parses as 0. A positive value caps outstanding Layer-Major OWN-I8 H2D DMA slots only when the existing P5 asynchronous stager path is active, clamped to [32, m.ring]. Credit is released by the existing consumer completion fences; the allocation ring size remains unchanged. This tunes m.copy bandwidth contention with compute and does not alter SSD/cache policy. See REPORT_V4_STRATA.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_W16_CACHE_MIB",
    "backends": [
     "cuda-hip"
@@ -35807,7 +36011,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -41670,7 +41874,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -41685,6 +41889,34 @@
    "status": "research",
    "owner": "strata-v3",
    "note": "V3 research, default OFF; literal 1 enables the exact query-LDS permutation in the existing pre75 QSA attention path only on gfx1030 Wave32, G=12 and k8v4. Global memory addresses, score/softmax/value arithmetic and existing multislot/other fast paths are unchanged. Diagnostic and production-entry parity include boundary cases; write canaries alone do not prove absence of invalid reads. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_RDNA2_PROMPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_rdna2_v4.inc",
+     "line": 205,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v4",
+   "note": "V4 research, default OFF; only literal 1 enables it. gfx1030 Wave32 k8v4 prompt attention for 24 query heads, 2 KV heads and head dimension 256. Streams 32-cell tiles with online FP32 softmax and no global partial-output buffer. Q uses two int8 residual images per 64-element scale group for sdot4 score products; K/V keep their existing cache quantization. Guards width/capacity, context cell, page holes and tail tiles before loads. This is a numerically approximate candidate requiring error and held-out quality validation. See REPORT_V4_STRATA.md.",
    "retire_after": "",
    "retired_in": ""
   },

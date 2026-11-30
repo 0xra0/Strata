@@ -636,7 +636,32 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
 // EXP_MODE=10: exact TN=1 versus mode 9's TN=4 on the SAME fixed VRAM weights.
 // All data is synthetic. No GGUF, SSD read, cache drop, or forced GPU cache eviction.
 // The largest pool is 30 experts, so these warm timings are not an E2E throughput prediction.
-int check_exp10(cudaStream_t stream, bool timings) {
+int check_exp10(cudaStream_t stream, bool timings, int v4_mt = 0) {
+    struct MtEnvRestore {
+        std::string old;
+        bool present = false;
+        MtEnvRestore() {
+            const char* v = std::getenv("STRATA_EXP_RDNA2_MT");
+            present = v != nullptr;
+            if (v) old = v;
+        }
+        ~MtEnvRestore() {
+#ifdef _WIN32
+            _putenv_s("STRATA_EXP_RDNA2_MT", present ? old.c_str() : "");
+#else
+            if (present) setenv("STRATA_EXP_RDNA2_MT", old.c_str(), 1);
+            else unsetenv("STRATA_EXP_RDNA2_MT");
+#endif
+        }
+    } mt_restore;
+    const auto set_mt = [&](int arm) {
+#ifdef _WIN32
+        _putenv_s("STRATA_EXP_RDNA2_MT", v4_mt && arm ? (v4_mt == 2 ? "2" : "1") : "0");
+#else
+        setenv("STRATA_EXP_RDNA2_MT", v4_mt && arm ? (v4_mt == 2 ? "2" : "1") : "0", 1);
+#endif
+    };
+    if (v4_mt) std::printf("V4_MT: mode9 vs same mode9 + STRATA_EXP_RDNA2_MT=%d; tolerance 1e-3 relative RMS; mode2 bound5/6 uses four launches\n", v4_mt);
     namespace k = strata::kernels;
 #if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     int device = 0, count = 0;
@@ -647,7 +672,8 @@ int check_exp10(cudaStream_t stream, bool timings) {
     }
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, device) != cudaSuccess ||
-        std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0) {
+        std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0 ||
+        (prop.gcnArchName[7] != '\0' && prop.gcnArchName[7] != ':') || prop.warpSize != 32) {
         std::printf("EXP10: skipped, requires gfx1030\n");
         return 77;
     }
@@ -668,11 +694,11 @@ int check_exp10(cudaStream_t stream, bool timings) {
     constexpr int out_rows = cap + 7, guard = 256;
     const size_t out_bytes = (size_t) out_rows * H * sizeof(float);
     const size_t scratch_bytes = k::native_expert_scratch_bytes(cap, FF);
-    std::printf("EXP10 %lld x %lld: fixed warm VRAM pool, no transfers timed; output + full scratch bit-exact\n",
+    std::printf(v4_mt ? "V4_MT %lld x %lld: fixed warm VRAM pool, no transfers timed; finite output/tolerance, scratch/stale/canary checks\n" : "EXP10 %lld x %lld: fixed warm VRAM pool, no transfers timed; output + full scratch bit-exact\n",
                 (long long) H, (long long) FF);
     k::native_grouped_set_v1(false);
     int failures = 0, cases = 0;
-    const int pairs[][2] = {{18, 20}, {18, 42}, {21, 20}, {21, 42}, {22, 20}, {22, 42},
+    const int pairs[][2] = {{16, 20}, {16, 42}, {17, 20}, {17, 42}, {18, 20}, {18, 42}, {21, 20}, {21, 42}, {22, 20}, {22, 42},
                             {23, 20}, {18, 8}};  // unchanged GU and down fallback formats too
     for (const auto& pair : pairs) {
         const auto L = k::native_expert_layout(pair[0], pair[1], H, FF);
@@ -737,7 +763,7 @@ int check_exp10(cudaStream_t stream, bool timings) {
         cudaEvent_t begin, end;
         ck(cudaEventCreate(&begin), "event create");
         ck(cudaEventCreate(&end), "event create");
-        for (int groups : {10, 30}) for (int width : {1, 2, 4, 6, 8, -1, -2, -3, 0}) {
+        for (int groups : {10, 30}) for (int width : {1, 2, 3, 4, 5, 6, 8, -1, -2, -3, -4, -5, -6, -7, 0}) {
             const int actual_groups = width == 0 ? 0 : groups;
             const int cap_groups = groups + 2;
             const int grid_groups = width == -2 ? 3 : 0;  // -1: TN=1 mixed sizes; -2: existing strided fallback
@@ -747,7 +773,7 @@ int check_exp10(cudaStream_t stream, bool timings) {
             int entries = prefix, actual_max = 0;
             for (int g = 0; g < actual_groups; ++g) {
                 start[g] = entries;
-                const int size = width == -3 ? 1 : width < 0 ? g % 9 : width;
+                const int size = width == -3 ? 1 : width == -4 ? g % 7 : width == -6 ? 3 : width < 0 ? g % 9 : width;
                 actual_max = std::max(actual_max, size);
                 for (int e = 0; e < size; ++e, ++entries) {
                     dst[entries] = permutation[entries];
@@ -762,14 +788,15 @@ int check_exp10(cudaStream_t stream, bool timings) {
             ck(cudaMemcpyAsync(ddst, dst.data(), dst.size() * sizeof(dst[0]), cudaMemcpyHostToDevice, stream), "destinations");
             ck(cudaMemcpyAsync(dtok, tok.data(), tok.size() * sizeof(tok[0]), cudaMemcpyHostToDevice, stream), "tokens");
             // width=-3 deliberately withholds the known singleton bound: mode 10 must fall back.
-            const int bound = width == -3 ? 0 : actual_max;
+            const int bound = (width == -3 || width == -6) ? 0 : width == -5 ? 2 : width == -7 ? 6 : actual_max;
             const auto launch = [&] {
                 k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap,
                                          dxq, scratch, out, stream, grid_groups, bound);
             };
             const auto result = [&](int mode, int stale, std::vector<uint8_t>& result_out,
                                     std::vector<uint8_t>* result_scratch) {
-                k::native_expert_set_mode(mode, 0);
+                k::native_expert_set_mode(v4_mt ? 9 : mode, 0);
+                set_mt(mode == 10);
                 ck(cudaMemsetAsync(out_raw, 0xA5, out_bytes + 2 * guard, stream), "output guards");
                 ck(cudaMemsetAsync(out, 0xFF, out_bytes, stream), "output fill");
                 ck(cudaMemsetAsync(scratch_raw, 0xA5, scratch_bytes + 2 * guard, stream), "scratch guards");
@@ -783,7 +810,9 @@ int check_exp10(cudaStream_t stream, bool timings) {
             };
             result(9, 0xA5, reference, &ref_scratch);
             result(10, 0xA5, candidate, &got_scratch);
-            bool ok = reference == candidate && ref_scratch == got_scratch;
+            const bool exact = reference == candidate && ref_scratch == got_scratch;
+            bool ok = v4_mt || exact;
+            double error2 = 0, ref2 = 0, max_abs = 0;
             const auto guarded = [](const std::vector<uint8_t>& data) {
                 return std::all_of(data.begin(), data.begin() + guard, [](uint8_t b) { return b == 0xA5; }) &&
                        std::all_of(data.end() - guard, data.end(), [](uint8_t b) { return b == 0xA5; });
@@ -794,25 +823,38 @@ int check_exp10(cudaStream_t stream, bool timings) {
                 for (int64_t j = 0; j < H; ++j) {
                     float value;
                     std::memcpy(&value, bytes + j * sizeof(float), sizeof value);
-                    if (written[row]) ok = std::isfinite(value) && ok;
+                    if (written[row]) {
+                        ok = std::isfinite(value) && ok;
+                        float refv;
+                        std::memcpy(&refv, reference.data() + guard + ((size_t) row * H + j) * sizeof(float), sizeof refv);
+                        const double delta = (double) value - refv;
+                        error2 += delta * delta;
+                        ref2 += (double) refv * refv;
+                        max_abs = std::max(max_abs, std::fabs(delta));
+                    }
                     else {
                         const uint8_t* p = bytes + j * sizeof(float);
                         ok = p[0] == 0xFF && p[1] == 0xFF && p[2] == 0xFF && p[3] == 0xFF && ok;
                     }
                 }
             }
+            const double rel_rms = std::sqrt(error2 / std::max(ref2, 1e-30));
+            if (v4_mt) ok = rel_rms <= 1e-3 && ok;
+            const auto stable = candidate;
             result(10, 0x3C, candidate, nullptr);  // stale scratch must not affect an active result
-            ok = reference == candidate && ok;
+            ok = stable == candidate && ok;
             ++cases;
             if (!ok) ++failures;
             std::printf("EXP10 pair=%d/%d groups=%d width=%d entries=%d cap=%d grid=%d bound=%d weights=%.2fMiB exact=%s",
                         pair[0], pair[1], actual_groups, width, entries - prefix, cap, grid_groups, bound,
                         (double) groups * L.bytes / (1024 * 1024), ok ? "PASS" : "FAIL");
-            if (timings && ok && actual_groups) {
+            if (v4_mt) std::printf(" mt_mode=%d exact_bytes=%s max_abs=%.9g rel_rms=%.9g", v4_mt, exact ? "yes" : "no", max_abs, rel_rms);
+            if (timings && ok && actual_groups && (!v4_mt || (width >= 2 && width <= 6) || width == -4)) {
                 constexpr int iters = 40, rounds = 3, warm = 8;
                 double total[2] = {};
                 for (int rep = 0; rep < rounds; ++rep) for (int arm : {0, 1, 1, 0}) {
-                    k::native_expert_set_mode(9 + arm, 0);
+                    k::native_expert_set_mode(v4_mt ? 9 : 9 + arm, 0);
+                    set_mt(arm);
                     for (int w = 0; w < warm; ++w) launch();
                     ck(cudaEventRecord(begin, stream), "begin event");
                     for (int i = 0; i < iters; ++i) launch();
@@ -823,7 +865,7 @@ int check_exp10(cudaStream_t stream, bool timings) {
                     total[arm] += (double) ms * 1000 / iters;
                 }
                 const double us9 = total[0] / (2 * rounds), us10 = total[1] / (2 * rounds);
-                std::printf(" mode9_us=%.3f mode10_us=%.3f speedup=%.4f", us9, us10, us9 / us10);
+                std::printf(v4_mt ? " base_us=%.3f mt_us=%.3f speedup=%.4f" : " mode9_us=%.3f mode10_us=%.3f speedup=%.4f", us9, us10, us9 / us10);
             }
             std::printf("\n");
         }
@@ -1148,8 +1190,13 @@ int main(int argc, char** argv) {
         failures += check_q5_1_min(s);
     } else if (mode == "--bf16-embd") {
         failures += check_bf16_embd(s);
-    } else if (mode == "--exp10-parity" || mode == "--exp10-bench") {
-        const int status = check_exp10(s, mode == "--exp10-bench");
+    } else if (mode == "--exp10-parity" || mode == "--exp10-bench" || mode == "--v4-mt-parity" || mode == "--v4-mt-bench" ||
+               mode == "--v4-mt2-parity" || mode == "--v4-mt2-bench") {
+        const bool mt_both = mode == "--v4-mt-parity" || mode == "--v4-mt-bench";
+        const bool mt_two = mode == "--v4-mt2-parity" || mode == "--v4-mt2-bench";
+        const bool timings = mode == "--exp10-bench" || mode == "--v4-mt-bench" || mode == "--v4-mt2-bench";
+        int status = check_exp10(s, timings, mt_two ? 2 : mt_both ? 1 : 0);
+        if (status == 0 && mt_both) status = check_exp10(s, timings, 2);
         cudaStreamDestroy(s);
         return status;
     } else if (mode == "--synthetic" || mode == "--synthetic-hadamard") {

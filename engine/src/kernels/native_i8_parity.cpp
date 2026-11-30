@@ -879,6 +879,8 @@ void bench_rdna2_p5(cudaStream_t s, int groups = 16) {
     set_env("STRATA_I8_TM", "0");
 }
 
+#include "native_i8_v4_bench.inc"
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -889,9 +891,12 @@ int main(int argc, char** argv) {
     const bool resources = argc == 2 && std::strcmp(argv[1], "--rdna2-resources") == 0;
     const bool single_bench = argc >= 2 && std::strcmp(argv[1], "--rdna2-single-bench") == 0;
     const bool p5_bench = argc >= 2 && std::strcmp(argv[1], "--p5-bench") == 0;
-    const bool large_groups = (single_bench || p5_bench) && argc == 3 && std::strcmp(argv[2], "--groups=128") == 0;
-    if (argc > 1 && ((!bench && !tile_bench && !resources && !single_bench && !p5_bench) || (argc > 2 && !large_groups))) {
-        std::fprintf(stderr, "usage: native_i8_parity [--rdna2-bench|--rdna2-tile-bench|--rdna2-resources|--rdna2-single-bench|--p5-bench [--groups=128]]\n"); return 2;
+    const bool v4_bench = argc >= 2 && std::strcmp(argv[1], "--v4-bench") == 0;
+    const bool v4_parity = argc >= 2 && std::strcmp(argv[1], "--v4-parity") == 0;
+    const bool v4_dma = argc == 2 && std::strcmp(argv[1], "--v4-dma-bench") == 0;
+    const bool large_groups = (single_bench || p5_bench || v4_bench || v4_parity) && argc == 3 && std::strcmp(argv[2], "--groups=128") == 0;
+    if (argc > 1 && ((!bench && !tile_bench && !resources && !single_bench && !p5_bench && !v4_bench && !v4_parity && !v4_dma) || (argc > 2 && !large_groups))) {
+        std::fprintf(stderr, "usage: native_i8_parity [--rdna2-bench|--rdna2-tile-bench|--rdna2-resources|--rdna2-single-bench|--p5-bench|--v4-dma-bench|--v4-bench|--v4-parity [--groups=128]]\n"); return 2;
     }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
@@ -918,8 +923,10 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-    if (bench || tile_bench || resources || single_bench || p5_bench) {
-        if (resources) probe_rdna2_resources(s);
+    if (bench || tile_bench || resources || single_bench || p5_bench || v4_bench || v4_parity || v4_dma) {
+        if (v4_dma) bench_rdna2_v4_dma(s);
+        else if (v4_bench || v4_parity) bench_rdna2_v4(s, large_groups ? 128 : 16, v4_bench);
+        else if (resources) probe_rdna2_resources(s);
         else if (p5_bench) bench_rdna2_p5(s, large_groups ? 128 : 16);
         else if (tile_bench || single_bench) bench_rdna2_tile(s, single_bench, large_groups ? 128 : 16);
         else bench_rdna2(s);
