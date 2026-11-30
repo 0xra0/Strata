@@ -36009,6 +36009,36 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_IQ512_EXACT_GU",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 815,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1282"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Preserves the default grouped IQ row arithmetic. AVX-512 VNNI + VPOPCNTDQ; opt-in, off unless set to 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ512_FUSED_MAX",
    "backends": [
     "cpu"

@@ -297,6 +297,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_IO_PREFETCH_DEPTH` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_IQ3S_MT1` | on / off | CPU | [DETAILS.md](DETAILS.md) |
 | `STRATA_IQ3S_WIDE` | number | Intel Arc | [INTEL.md](INTEL.md) |
+| `STRATA_IQ512_EXACT_GU` | on / off | CPU | [DETAILS.md](DETAILS.md) |
 | `STRATA_IQ512_FUSED_MAX` | number | CPU | - |
 | `STRATA_IQ_DECODE_FAST` | on / off | Intel Arc | [INTEL.md](INTEL.md) |
 | `STRATA_IQ_DECODE_FAST_FMTS` | on / off | Intel Arc | [INTEL.md](INTEL.md) |

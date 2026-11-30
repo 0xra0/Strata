@@ -14,6 +14,10 @@ bool iq512_gather_on() noexcept;
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq512_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                    int nt, float* const* ff, int r0, int r1);
+/// Optional fused loads / fast sign decoding, preserving iq512_gu_rows' sixteen-lane accumulation.
+/// The caller checks cpu_vnni_ok(); falls back to iq512_gu_rows without VPOPCNTDQ or for IQ2_S.
+void iq512_exact_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                         int nt, float* const* ff, int r0, int r1);
 /// out[t][r] = w_r . a[t], rows [r0, r1).
 void iq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);
