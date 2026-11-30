@@ -339,6 +339,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_COLD_CAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 3636,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "460922acc8",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "460922acc8",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 2 opt-in (default 0): caps SSD-cold (tier_of>=2) swaps per adapt round while allowing RAM-warm swaps freely.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_EVICT_SYNC",
    "backends": [
     "cuda-hip"
@@ -10029,6 +10062,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_EXP9_D20_LDS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 8153,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "626906a9c5",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "626906a9c5",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 1 opt-in (default off): toggles LDS staging in RDNA2 exact EXP_MODE=9 down-projection kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_EXPDEC",
    "backends": [
     "cuda-hip"
@@ -17580,6 +17646,45 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in tensor-core Q8 hidden-combine kernel in engine/src/kernels/cuda/fused_gr.cu:3907",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_REQ4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6527,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6527,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "626906a9c5",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "626906a9c5",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 1 opt-in approx (default 0): IQ4_NL hyper-connection weight requantization (1=full IQ4, 2=mixed Q8/IQ4).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -41523,6 +41628,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LM_I8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 9221,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "460922acc8",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "460922acc8",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 2 opt-in (default 0): enables HIP OWN-I8 1-pass Layer-Major prefill on multi-chunk prompts (KL=3.5e-5 vs chunk-major).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_LM_PREFETCH",
    "backends": [
     "cuda-hip"
@@ -46800,6 +46938,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_ADAPT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 3645,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "460922acc8",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "460922acc8",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 2 opt-in exact verification (default off): cache/miss-aware adaptive MTP speculative window width and early draft stop.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",
@@ -51524,6 +51695,39 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "code_default=0 in engine/src/prefill/dense_fp4_tc.cu:392; opt-in Blackwell FP4 dense prefill tensor-core path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_DIRECT_HYBRID",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 1695,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "460922acc8",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "460922acc8",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 2 opt-in exact (default 0): prefill uses RAM memcpy for page-cache-warm experts and 4-thread fail-closed O_DIRECT pread for cold experts.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68874,6 +69078,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_RDNA2_HEAD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/rdna_mmvq.cu",
+     "line": 427,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "626906a9c5",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "626906a9c5",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 1 opt-in (default 0): RDNA2 selective LM head MMVQ dispatch policy.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_RDNA2_SGEMM",
    "backends": [
     "cuda-hip",
@@ -70096,6 +70333,72 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTE_SMART",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 226,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "626906a9c5",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "460922acc8",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 1 opt-in approx (default off): perturbation-budgeted, window-coherent MoE top-10 routing.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTE_SMART_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 300,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "460922acc8",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "460922acc8",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 2 opt-in approx (default off): tier-aware (OS page-cache warm bitmap), edge-layer protected, margin-adaptive SMART v2 routing.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72015,6 +72318,63 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[reviewed] Tile 2 measured slower (3.00 vs 2.82 ms); tile selector, no ship verdict on the switch. [src/kernels/cuda/qsa_select.cu:2299]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SKIP_ZERO_PCIE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1769,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16377,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16377,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16377,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16377,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "626906a9c5",
+   "first_date": "2026-11-26",
+   "since": null,
+   "last_commit": "626906a9c5",
+   "last_date": "2026-11-26",
+   "status": "research",
+   "owner": "",
+   "note": "Phase 1 opt-in exact (default 0): on-device VRAM hit planning when --pcie-frac 0 to avoid host plan/PCIe flag waits.",
    "retire_after": "",
    "retired_in": ""
   },
