@@ -1650,7 +1650,7 @@
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:75",
     "docs/NVIDIA_V100.md:135",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -3264,7 +3264,7 @@
     "docs/OLDER_GPUS.md:290",
     "docs/OLDER_GPUS.md:296",
     "docs/OLDER_GPUS.md:331",
-    "docs/DETAILS.md:1346"
+    "docs/DETAILS.md:1347"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -7485,13 +7485,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 736,
+     "line": 748,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 861,
+     "line": 873,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -8282,9 +8282,9 @@
     "docs/EXCHANGE_ROTATION.md:89",
     "docs/EXCHANGE_ROTATION.md:164",
     "docs/DETAILS.md:298",
-    "docs/DETAILS.md:1397",
-    "docs/DETAILS.md:1495",
-    "docs/DETAILS.md:1676",
+    "docs/DETAILS.md:1398",
+    "docs/DETAILS.md:1496",
+    "docs/DETAILS.md:1677",
     "docs/bench-results/2026-10-06-community-2x-rx-7900-gre/README.md:104",
     "docs/bench-results/2026-10-07-community-rtx-5090-laptop-ud-iq4xs/README.md:116",
     "docs/bench-results/2026-10-06-community-rtxpro-v0140/README.md:117"
@@ -8369,9 +8369,9 @@
     "docs/EXPERTDEC.md:4",
     "docs/EXPERTDEC.md:5",
     "docs/EXPERTDEC.md:40",
-    "docs/DETAILS.md:1297",
-    "docs/DETAILS.md:1493",
-    "docs/DETAILS.md:1710"
+    "docs/DETAILS.md:1298",
+    "docs/DETAILS.md:1494",
+    "docs/DETAILS.md:1711"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10088,7 +10088,7 @@
     "docs/NVIDIA_V100.md:72",
     "docs/NVIDIA_V100.md:138",
     "docs/OLDER_GPUS.md:151",
-    "docs/DETAILS.md:1488"
+    "docs/DETAILS.md:1489"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11139,7 +11139,7 @@
     "docs/NVIDIA_V100.md:59",
     "docs/STRIX_HALO.md:117",
     "docs/RADEON_780M.md:87",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12712,8 +12712,8 @@
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:76",
     "docs/NVIDIA_V100.md:135",
-    "docs/DETAILS.md:1487",
-    "docs/DETAILS.md:1494"
+    "docs/DETAILS.md:1488",
+    "docs/DETAILS.md:1495"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -12876,7 +12876,7 @@
     "docs/DETAILS.md:1488",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -12973,7 +12973,7 @@
     "docs/DETAILS.md:1488",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -13018,7 +13018,7 @@
     "docs/DETAILS.md:1488",
     "docs/NVIDIA_V100.md:51",
     "docs/NVIDIA_V100.md:57",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "534802c8dc",
    "first_date": "2026-11-22",
@@ -14840,7 +14840,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1286",
+    "docs/DETAILS.md:1287",
     "docs/AMD_HIP.md:274",
     "docs/AMD_HIP.md:288",
     "docs/DETAILS.md:1287",
@@ -18792,6 +18792,36 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_IQ512_EXACT_GU",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 701,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1282"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Preserves the default grouped IQ row arithmetic. AVX-512 VNNI + VPOPCNTDQ; opt-in, off unless set to 1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IQ512_FUSED_MAX",
    "backends": [
     "cpu"
@@ -18919,7 +18949,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 798,
+     "line": 810,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -19396,7 +19426,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 799,
+     "line": 811,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -19445,7 +19475,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 809,
+     "line": 821,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -21195,7 +21225,7 @@
     "docs/NVIDIA_V100.md:57",
     "docs/STRIX_HALO.md:116",
     "docs/RADEON_780M.md:87",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -26952,13 +26982,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 736,
+     "line": 748,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 861,
+     "line": 873,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -26998,7 +27028,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 841,
+     "line": 853,
      "backend": "cpu",
      "fn": "getenv"
     },
@@ -27092,7 +27122,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 797,
+     "line": 809,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -27263,7 +27293,7 @@
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 808,
+     "line": 820,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -27570,13 +27600,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 729,
+     "line": 741,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 854,
+     "line": 866,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -27611,13 +27641,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 722,
+     "line": 734,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 849,
+     "line": 861,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -27652,7 +27682,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 822,
+     "line": 834,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -39743,7 +39773,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 823,
+     "line": 835,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -40970,9 +41000,9 @@
     "docs/QSAROWS.md:51",
     "docs/QSAROWS.md:53",
     "docs/QSAROWS.md:70",
-    "docs/DETAILS.md:1296",
-    "docs/DETAILS.md:1486",
-    "docs/DETAILS.md:1710"
+    "docs/DETAILS.md:1297",
+    "docs/DETAILS.md:1487",
+    "docs/DETAILS.md:1711"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -42862,7 +42892,7 @@
     "docs/DETAILS.md:1229",
     "docs/DETAILS.md:1233",
     "docs/DETAILS.md:1234",
-    "docs/DETAILS.md:1704",
+    "docs/DETAILS.md:1705",
     "docs/bench-results/2026-11-22-community-rtx-4090-qwen3-8-flash-next-unsloth-ud-iq3-xxs/README.md:24",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
     "docs/bench-results/2026-10-12-p40-sm61-kernels/README.md:154",
@@ -43330,8 +43360,8 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/NVIDIA_V100.md:57",
-    "docs/DETAILS.md:1343",
-    "docs/DETAILS.md:1487",
+    "docs/DETAILS.md:1344",
+    "docs/DETAILS.md:1488",
     "docs/AMD_HIP.md:305",
     "docs/AMD_HIP.md:352",
     "docs/AMD_HIP.md:353",
@@ -43540,7 +43570,7 @@
     "docs/NVIDIA_V100.md:57",
     "docs/OLDER_GPUS.md:184",
     "docs/release-notes-0.2.7.md:53",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -43665,7 +43695,7 @@
    "doc_mentions": [
     "docs/OLDER_GPUS.md:281",
     "docs/OLDER_GPUS.md:291",
-    "docs/DETAILS.md:1344",
+    "docs/DETAILS.md:1345",
     "docs/AMD_HIP.md:519",
     "docs/AMD_HIP.md:725",
     "docs/AMD_HIP.md:810",
@@ -44272,7 +44302,7 @@
     "docs/STRIX_HALO.md:118",
     "docs/STRIX_HALO.md:231",
     "docs/RADEON_780M.md:87",
-    "docs/DETAILS.md:1487",
+    "docs/DETAILS.md:1488",
     "docs/AMD_HIP.md:271",
     "docs/AMD_HIP.md:276",
     "docs/AMD_HIP.md:289",
@@ -45075,7 +45105,7 @@
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:132",
     "docs/COMMUNITY_BENCHMARKS.md:40",
-    "docs/DETAILS.md:1487",
+    "docs/DETAILS.md:1488",
     "docs/bench-results/COMMUNITY.md:109",
     "docs/bench-results/2026-10-08-community-v100-sm70-table/README.md:4",
     "docs/bench-results/2026-10-08-community-v100-sm70-table/README.md:42",
@@ -50903,7 +50933,7 @@
     "docs/NVIDIA_V100.md:80",
     "docs/STRIX_HALO.md:116",
     "docs/RADEON_780M.md:87",
-    "docs/DETAILS.md:1487"
+    "docs/DETAILS.md:1488"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",

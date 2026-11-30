@@ -199,11 +199,13 @@ template <> struct Fmt<23> {
     }
 };
 
+template <int TY> struct FmtX;
+
 template <bool Singleton> struct RowAccumulator;
 template <> struct RowAccumulator<false> { using Type = __m512; };
 template <> struct RowAccumulator<true> { using Type = __m256; };
 
-template <int TY, int NT, bool Singleton = false>
+template <int TY, int NT, bool Singleton = false, bool FastSign = false>
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     // Decode weights once for the group; select the accumulation order at compile time.
     using Acc = typename RowAccumulator<Singleton>::Type;
@@ -227,7 +229,8 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
         for (int j = 0; j < 4; ++j) {
             __m512i g, sc;
             __mmask64 m;
-            Fmt<TY>::decode(blk, j, g, m, sc);
+            if constexpr (FastSign) FmtX<TY>::decode(blk, j, g, m, sc);
+            else Fmt<TY>::decode(blk, j, g, m, sc);
             for (int t = 0; t < NT; ++t) {
                 const __m512i yv = _mm512_loadu_si512((const void*) (y[t][i].qs + 64 * j));
                 const __m512i ys = _mm512_mask_sub_epi8(yv, m, zero, yv);
@@ -262,7 +265,7 @@ inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y,
     }
 }
 
-template <int TY, int NT, bool Singleton = false>
+template <int TY, int NT, bool Singleton = false, bool FastSign = false>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
     const block_q8_K* y[NT];
@@ -270,8 +273,8 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
     const int nb = n / QK_K;
     float g[NT], u[NT];
     for (int r = r0; r < r1; ++r) {
-        row_dot<TY, NT, Singleton>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot<TY, NT, Singleton>(blob + up_off + (size_t) r * gu_row, nb, y, u);
+        row_dot<TY, NT, Singleton, FastSign>(blob + (size_t) r * gu_row, nb, y, g);
+        row_dot<TY, NT, Singleton, FastSign>(blob + up_off + (size_t) r * gu_row, nb, y, u);
         for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
     }
 }
@@ -287,18 +290,18 @@ void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act,
     }
 }
 
-template <int TY, bool Singleton = false>
+template <int TY, bool Singleton = false, bool FastSign = false>
 void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                 float* const* ff, int r0, int r1) {
     switch (nt) {
-        case 1: gu_rows<TY, 1, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8, Singleton>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 1: gu_rows<TY, 1, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 2: gu_rows<TY, 2, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 3: gu_rows<TY, 3, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 4: gu_rows<TY, 4, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 5: gu_rows<TY, 5, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 6: gu_rows<TY, 6, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 7: gu_rows<TY, 7, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        default: gu_rows<TY, 8, Singleton, FastSign>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
     }
 }
 
@@ -692,7 +695,7 @@ void iq512x_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void
 // rounding only.  The sign masks of IQ2_XXS / IQ2_XS / IQ3_XXS come from VPOPCNTDQ (FmtX).
 namespace {
 
-template <int TY, int NT>
+template <int TY, int NT, bool DefaultOrder = false>
 void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff, int r0, int r1) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
@@ -701,8 +704,12 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
     for (int r = r0; r < r1; ++r) {
         const uint8_t* gr = blob + (size_t) r * gu_row;
         const uint8_t* ur = blob + up_off + (size_t) r * gu_row;
-        __m256 ag[NT], au[NT];
-        for (int t = 0; t < NT; ++t) ag[t] = au[t] = _mm256_setzero_ps();
+        using Acc = typename RowAccumulator<!DefaultOrder>::Type;
+        Acc ag[NT], au[NT];
+        for (int t = 0; t < NT; ++t) {
+            if constexpr (DefaultOrder) ag[t] = au[t] = _mm512_setzero_ps();
+            else ag[t] = au[t] = _mm256_setzero_ps();
+        }
         for (int i = 0; i < nb; ++i) {
             const uint8_t* gb = gr + (size_t) i * FmtX<TY>::bytes;
             const uint8_t* ub = ur + (size_t) i * FmtX<TY>::bytes;
@@ -725,15 +732,29 @@ void gu_fused(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const vo
                     iu[t] = _mm512_dpwssd_epi32(iu[t], _mm512_maddubs_epi16(ug, _mm512_mask_sub_epi8(yv, um, zero, yv)), us);
                 }
             }
-            const float dg = h2f(u16(gb)), du = h2f(u16(ub));
+            // DefaultOrder retains row_dot's scale multiplication before the FMA.
+            constexpr float scale = DefaultOrder ? FmtX<TY>::K : 1.f;
+            const float dg = h2f(u16(gb)) * scale, du = h2f(u16(ub)) * scale;
             for (int t = 0; t < NT; ++t) {
                 const float yd = y[t][i].d;
-                ag[t] = _mm256_fmadd_ps(_mm256_set1_ps(dg * yd), _mm256_cvtepi32_ps(fold256(ig[t])), ag[t]);
-                au[t] = _mm256_fmadd_ps(_mm256_set1_ps(du * yd), _mm256_cvtepi32_ps(fold256(iu[t])), au[t]);
+                if constexpr (DefaultOrder) {
+                    ag[t] = _mm512_fmadd_ps(_mm512_set1_ps(dg * yd), _mm512_cvtepi32_ps(ig[t]), ag[t]);
+                    au[t] = _mm512_fmadd_ps(_mm512_set1_ps(du * yd), _mm512_cvtepi32_ps(iu[t]), au[t]);
+                } else {
+                    ag[t] = _mm256_fmadd_ps(_mm256_set1_ps(dg * yd), _mm256_cvtepi32_ps(fold256(ig[t])), ag[t]);
+                    au[t] = _mm256_fmadd_ps(_mm256_set1_ps(du * yd), _mm256_cvtepi32_ps(fold256(iu[t])), au[t]);
+                }
             }
         }
         for (int t = 0; t < NT; ++t) {
-            const float g = FmtX<TY>::K * hsum8_ggml(ag[t]), u = FmtX<TY>::K * hsum8_ggml(au[t]);
+            float g, u;
+            if constexpr (DefaultOrder) {
+                g = _mm512_reduce_add_ps(ag[t]);
+                u = _mm512_reduce_add_ps(au[t]);
+            } else {
+                g = FmtX<TY>::K * hsum8_ggml(ag[t]);
+                u = FmtX<TY>::K * hsum8_ggml(au[t]);
+            }
             ff[t][r] = (g / (1.f + std::exp(-g))) * u;
         }
     }
@@ -754,7 +775,44 @@ void gu_fused_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int 
     }
 }
 
+
+// Kept to at most three tokens: the sixteen-lane accumulator uses more
+// registers than the eight-lane ggml-order kernel.
+template <int TY>
+void gu_fused_default_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                         float* const* ff, int r0, int r1) {
+    switch (nt) {
+        case 1: gu_fused<TY, 1, true>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 2: gu_fused<TY, 2, true>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 3: gu_fused<TY, 3, true>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
+    }
+}
+
 }  // namespace
+
+void iq512_exact_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
+                   float* const* ff, int r0, int r1) {
+    // Opt-in only on CPUs with VPOPCNTDQ. For small groups, share activation
+    // loads but keep each projection's original sixteen-lane accumulation.
+    // Wider groups use separate projections to avoid excessive register use.
+    // IQ2_S retains the original path: no consistent gain on the measured Zen 4.
+    if (has_vpopcnt()) {
+        if (nt >= 1 && nt <= 3) {
+            switch (type) {
+                case 16: gu_fused_default_nt<16>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+                case 17: gu_fused_default_nt<17>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+                case 18: gu_fused_default_nt<18>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+                case 21: gu_fused_default_nt<21>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+            }
+        }
+        switch (type) {
+            case 16: gu_rows_nt<16, false, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+            case 17: gu_rows_nt<17, false, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+            case 18: gu_rows_nt<18, false, true>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); return;
+        }
+    }
+    iq512_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+}
 
 bool iq512f_supported(int type) noexcept { return has_vpopcnt() && (type == 16 || type == 17 || type == 18 || type == 21 || type == 22); }
 

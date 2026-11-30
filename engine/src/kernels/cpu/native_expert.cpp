@@ -694,6 +694,18 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
             // Otherwise use the singleton dot below, keeping its row-major weight reuse across tokens.
         } else {
             if (avx512 && iq512_supported(f.gu_type)) {
+#if defined(__x86_64__) || defined(_M_X64)
+                // The default 16-lane sums, not STRATA_IQ512_FUSED_MAX's ggml-order sums.
+                // Opt-in so other CPUs keep their existing performance.
+                static const bool exact_gu = [] {
+                    const char* v = std::getenv("STRATA_IQ512_EXACT_GU");
+                    return v && v[0] == '1' && v[1] == '\0';
+                }();
+                if (exact_gu) {
+                    iq512_exact_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+                    return;
+                }
+#endif
                 iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
                 return;
             }
