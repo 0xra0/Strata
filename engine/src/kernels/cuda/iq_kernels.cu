@@ -6806,7 +6806,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
     __shared__ uint32_t sgrid[kGridN];
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ int sh_raw[];   // TN entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -6936,7 +6936,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass8(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass8(std::integral_constant<int, 1>{}); break;
                     case 2: pass8(std::integral_constant<int, 2>{}); break;
                     case 3: pass8(std::integral_constant<int, 3>{}); break;
@@ -6994,7 +6995,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
                     case 3: pass16(std::integral_constant<int, 3>{}); break;
@@ -7045,7 +7047,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     }
                 }
             };
-            switch (cn) {
+            if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+            else switch (cn) {
                 case 1: pass(std::integral_constant<int, 1>{}); break;
                 case 2: pass(std::integral_constant<int, 2>{}); break;
                 case 3: pass(std::integral_constant<int, 3>{}); break;
@@ -7144,8 +7147,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += TN) {
+        const int cn = min(TN, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
@@ -7191,7 +7194,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
                     case 3: pass16(std::integral_constant<int, 3>{}); break;
@@ -7248,7 +7252,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
                     case 2: pass(std::integral_constant<int, 2>{}); break;
                     case 3: pass(std::integral_constant<int, 3>{}); break;
@@ -7303,6 +7308,31 @@ bool gfx1151_exp8(int dev) {
 #endif
 }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
+// Resource evidence for native_expert_parity's explicit mode override only; no query
+// occurs in the engine's environment-selected route or in a steady-state timed loop.
+template<int T, bool GU, int TN>
+void exp_decode_resources_once(size_t dynamic_bytes) {
+#if defined(__HIPCC__)
+    if (g_exp_mode != 9 && g_exp_mode != 10) return;
+    static bool said = false;
+    if (said) return;
+    said = true;
+    const void* kernel = [] {
+        if constexpr (GU) return reinterpret_cast<const void*>(native_gu_fused_kernel<T, true, TN>);
+        else return reinterpret_cast<const void*>(native_down_lds_kernel<T, true, TN>);
+    }();
+    hipFuncAttributes attrs{};
+    const int attr_error = (int) hipFuncGetAttributes(&attrs, kernel);
+    int active = 0;
+    const int occupancy_error = attr_error ? -1 : (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active, kernel, 256, dynamic_bytes);
+    std::fprintf(stderr, "EXP decode %s type=%d TN=%d regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
+                 GU ? "GU" : "Down", T, TN, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes,
+                 dynamic_bytes, active, attr_error, occupancy_error);
+#else
+    (void) dynamic_bytes;
+#endif
+}
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
@@ -7441,7 +7471,38 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 size_t native_expert_i8_smem_limit() noexcept { return i8_smem_limit(); }
 
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept {
-    return {g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
+    NativeExpertI8Launch result{g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
+#if defined(__HIPCC__)
+    // Bench-only introspection: no HIP resource query is performed by native_expert_i8 itself.
+    const auto query = [&](const void* kernel, size_t dynamic_bytes) {
+        NativeExpertI8Resources info;
+        if (kernel == nullptr) return info;
+        hipFuncAttributes attrs{};
+        info.attr_error = (int) hipFuncGetAttributes(&attrs, kernel);
+        if (info.attr_error == 0) {
+            info.num_regs = attrs.numRegs;
+            info.local_bytes = attrs.localSizeBytes;
+            info.static_shared_bytes = attrs.sharedSizeBytes;
+            info.occupancy_error = (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &info.active_blocks, kernel, I8_NT, dynamic_bytes);
+            if (result.tile == 8) {
+                // BW=BM=128 and K=64: one W/A/scale stage is 25,600 bytes.
+                // Keep grid/sign/src storage and the exact compiled VGPR count.
+                constexpr size_t stage = 4 * (I8BSmem<18>::SZ_W + I8BSmem<18>::SZ_A +
+                                              I8BSmem<18>::SZ_R + I8BSmem<18>::SZ_D);
+                if (dynamic_bytes >= stage) {
+                    info.half_lds_bytes = dynamic_bytes - stage;
+                    info.half_lds_occupancy_error = (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &info.half_lds_active_blocks, kernel, I8_NT, info.half_lds_bytes);
+                }
+            }
+        }
+        return info;
+    };
+    result.gu_resources = query(g_i8_last.gu_kernel, result.gu_bytes);
+    result.down_resources = query(g_i8_last.down_kernel, result.down_bytes);
+#endif
+    return result;
 }
 
 int native_expert_i8_probe_launch(size_t bytes) noexcept {
@@ -7561,7 +7622,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     block_q8_1* hq = (block_q8_1*) scratch;
     const size_t hqb = ((size_t) cap_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
     int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + hqb);
-    int tm = i8_env_int("STRATA_I8_TM", 0);   // research: the tile code (2, 3 or 4 rows of 16 entries per thread -> 32, 48 or 64 entries; 8 = variant B, 128 entries)
+    const int requested_tm = i8_env_int("STRATA_I8_TM", 0);   // research: 9 = rejected RDNA2 64x64, 10 = 128x128 single-buffer experiment
+    int tm = requested_tm;   // 2/3/4 = 32/48/64 entries, 8 = variant B (128 entries); ordinary 0..8 behavior is unchanged
     const int64_t avg = cap_entries / cap_groups;
     const bool b_ok = L.n_embd % 128 == 0 && L.n_ff % 64 == 0;
     const bool tm_set = tm > 0;
@@ -7607,6 +7669,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // V3: exact unpack and sign arithmetic, without changing the tile pick or float sums.
+    // Read dynamically so the model-free parity/ABBA bench can switch on the same device buffers.
+    a.rdna2 = i8_env_int("STRATA_I8_RDNA2", 0) == 1 && rdna2_device;
+#endif
     switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;
@@ -7783,7 +7850,8 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, int max_group_entries) {
+    (void) max_group_entries;   // other backends/layouts retain their existing launch choice
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -7919,12 +7987,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
 #if defined(STRATA_HIP_GFX906)
-    const int em0 = exp_mode();
+    const int em_requested = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
-    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+    const int em_requested = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #endif
+    // Mode 10 is an opt-in exact singleton token tile. Only an explicit caller-proven
+    // group bound of one selects it; unknown/larger bounds and other devices/formats
+    // retain mode 9. TN=1 still loops every actual entry, even if a hint is imprecise.
+    // Never infer a group bound from cap_entries / top-k: this API accepts arbitrary plans.
+    bool exp10 = false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const bool exp10_pair = (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22) &&
+                           (L.d_type == 20 || L.d_type == 42);
+    exp10 = em_requested == 10 && max_group_entries == 1 && exp10_pair &&
+            std::strncmp(i8_device_gcn(), "gfx1030", 7) == 0;
+#endif
+    const int em0 = em_requested == 10 ? 9 : em_requested;
 #endif
 #if STRATA_EXP_LAYOUTS
     const bool fused_gu = w64_tc_gu_done || (!nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&

@@ -977,6 +977,7 @@ struct DenseShape {
     int64_t N, K;
     int uses;
     const char* site;
+    int64_t ldy = 0; // alpha/beta share a [T, 2*HV] output; the rocBLAS table keys this stride
 };
 std::vector<DenseShape> dense_shapes() {
     const auto& g = strata::core::kCompiledGeometry;
@@ -984,11 +985,12 @@ std::vector<DenseShape> dense_shapes() {
                   KV = g.n_head_kv * g.head_dim, IQW = g.idx_q_heads * g.idx_key_dim;
     const int nl = (int) g.n_layers, nq = (int) g.n_qsa_layers(), ng = (int) g.n_gdn_layers();
     return {{"gdn_qkv", false, C, Nn, ng, "4393"},           {"gdn_gate", false, ZV, Nn, ng, "4401"},       {"gdn_out", false, Nn, ZV, ng, "4424"},
-            {"ssm_alpha_beta", true, g.ssm_v_heads, Nn, 2 * ng, "4402-4403"},
+            {"ssm_alpha_beta", true, g.ssm_v_heads, Nn, 2 * ng, "5233-5234", 2 * g.ssm_v_heads},
             {"qsa_q", false, 2 * QW, Nn, nq, "4448"},        {"qsa_k_v", false, KV, Nn, 2 * nq, "4445-4446"}, {"qsa_out", false, Nn, QW, nq, "4785"},
             {"idx_k", true, g.idx_key_dim, Nn, nq, "4450"},  {"idx_q", true, IQW, Nn, nq, "4451"},
             {"hc_down", true, LR, D, 2 * nl, "4336"},        {"hc_up", true, D, LR, 2 * nl, "4345/4366"},   {"hc_inj", true, g.hc, D, 2 * nl, "4368"},
-            {"router", true, g.n_expert, Nn, nl, "4797"},
+            {"router", true, g.n_expert, Nn, nl, "5628"},
+            {"shexp_gate_inp", true, 1, Nn, nl, "5697"},
             {"shexp_gate_up", false, g.n_ff_shexp, Nn, 2 * nl, "4861-4862"}, {"shexp_down", false, Nn, g.n_ff_shexp, nl, "4864"}};
 }
 uint16_t f2bf(float f) {
@@ -1006,7 +1008,7 @@ float bf2f(uint16_t h) {
 
 void run_dense_cell(const DenseShape& d, int T, ggml_type ntype, const Opts& o, const Card& card, pf::Gemm& gemm, cudaStream_t st, bool dflt_on,
                     double* sum_off, double* sum_on) {
-    const int64_t N = d.N, K = d.K;
+    const int64_t N = d.N, K = d.K, ldy = d.ldy > 0 ? d.ldy : N;
     if (!d.bf16 && !fits_blocks(ntype, K)) { std::printf("   %-15s skipped: K=%lld is not a whole number of %s blocks\n", d.name, (long long) K, ggml_type_name(ntype)); return; }
     std::mt19937 rng(o.seed + (unsigned) (N * 31 + K));
     // weights (BF16 tensor or GGUF blocks), kept on the host as FP32 for the reference
@@ -1051,7 +1053,7 @@ void run_dense_cell(const DenseShape& d, int T, ggml_type ntype, const Opts& o, 
             ck(cudaMemcpy(xh.as<uint8_t>() + (size_t) r0 * K * 2, ch.data(), (size_t) (n * K) * 2, cudaMemcpyHostToDevice), "x");
         }
     }
-    Dev y((size_t) T * N * 4);
+    Dev y((size_t) T * ldy * 4);
     ck(cudaDeviceSynchronize(), "uploads");
 
     // the CPU FP32 reference on the sample rows
@@ -1074,8 +1076,8 @@ void run_dense_cell(const DenseShape& d, int T, ggml_type ntype, const Opts& o, 
     }
     auto run = [&](bool on) {
         gemm.set_f16_io(on);
-        if (d.bf16) gemm.bf16((on && FB_HIP_ON) ? xh.as<uint16_t>() : xbf.as<uint16_t>(), w.as<uint16_t>(), y.as<float>(), T, N, K);
-        else gemm.native(xh.as<uint16_t>(), (int) ntype, w.p, y.as<float>(), T, N, K);
+        if (d.bf16) gemm.bf16((on && FB_HIP_ON) ? xh.as<uint16_t>() : xbf.as<uint16_t>(), w.as<uint16_t>(), y.as<float>(), T, N, K, ldy);
+        else gemm.native(xh.as<uint16_t>(), (int) ntype, w.p, y.as<float>(), T, N, K, ldy);
     };
     cudaEvent_t ea, eb;
     ck(cudaEventCreate(&ea), "event");
@@ -1099,7 +1101,7 @@ void run_dense_cell(const DenseShape& d, int T, ggml_type ntype, const Opts& o, 
         std::vector<float> got((size_t) nsamp * (size_t) N);
         uint64_t h = 1469598103934665603ull;
         for (int s = 0; s < nsamp; ++s) {
-            ck(cudaMemcpy(got.data() + (size_t) s * (size_t) N, y.as<uint8_t>() + (size_t) srow[(size_t) s] * (size_t) N * 4, (size_t) N * 4, cudaMemcpyDeviceToHost), "download");
+            ck(cudaMemcpy(got.data() + (size_t) s * (size_t) N, y.as<uint8_t>() + (size_t) srow[(size_t) s] * (size_t) ldy * 4, (size_t) N * 4, cudaMemcpyDeviceToHost), "download");
             const uint32_t* u = (const uint32_t*) (got.data() + (size_t) s * (size_t) N);
             for (int64_t c = 0; c < N; ++c) { h = (h ^ u[c]) * 1099511628211ull; nonfin[on] += !std::isfinite(got[(size_t) s * (size_t) N + (size_t) c]); }
         }
@@ -1123,9 +1125,9 @@ void run_dense_cell(const DenseShape& d, int T, ggml_type ntype, const Opts& o, 
                 (long long) N, (long long) K, d.uses, m_off, m_on, m_off / m_on, err[0].rms, err[0].worst, err[1].rms, err[1].worst);
     std::string cn = card.name;
     for (char& c : cn) if (c == ' ') c = '_';
-    std::printf("RESULT dense=1 gemm=%s kind=%s site=prefill.cpp:%s tokens=%d N=%lld K=%lld uses=%d ms_off=%.3f ms_on=%.3f off_over_on=%.3f spread_off=%.3f spread_on=%.3f repeats=%d "
+    std::printf("RESULT dense=1 gemm=%s kind=%s site=prefill.cpp:%s tokens=%d N=%lld K=%lld ldy=%lld uses=%d ms_off=%.3f ms_on=%.3f off_over_on=%.3f spread_off=%.3f spread_on=%.3f repeats=%d "
                 "err_off=%.3e/%.3e err_on=%.3e/%.3e hash_off=%016llx hash_on=%016llx nonfinite=%lld f16io_effective=%d f16io_default_here=%d card=%s arch=%s\n",
-                d.name, d.bf16 ? "bf16" : ggml_type_name(ntype), d.site, T, (long long) N, (long long) K, d.uses, m_off, m_on, m_off / m_on, spread(t_off), spread(t_on), o.repeats,
+                d.name, d.bf16 ? "bf16" : ggml_type_name(ntype), d.site, T, (long long) N, (long long) K, (long long) ldy, d.uses, m_off, m_on, m_off / m_on, spread(t_off), spread(t_on), o.repeats,
                 err[0].rms, err[0].worst, err[1].rms, err[1].worst, (unsigned long long) hsh[0], (unsigned long long) hsh[1], nonfin[0] + nonfin[1], FB_HIP_ON ? 1 : 0,
                 dflt_on ? 1 : 0, cn.c_str(), card.arch.c_str());
     std::fflush(stdout);
@@ -1309,8 +1311,8 @@ int main(int argc, char** argv) {
             if (!o.tokens_set) o.tokens = {2048, 8192, 20000};
             if (o.quick) { o.tokens = {512}; if (o.only.size() == 1 && o.only[0] == "IQ3_XXS / IQ4_NL") o.only.clear(); }   // (--quick put its expert pair in --only)
             const bool dflt_on = pf::prompt_f16();
-            std::printf("  dense mode: Flash-Next (compiled geometry) projection GEMMs, native weights %s; FP16 io off = Gemm as the engine runs it by default, on = Gemm::set_f16_io(true) (STRATA_HIP_PROMPT_F16=1);\n"
-                        "  prompt_f16() here: %s (the engine turns it on only when STRATA_HIP_PROMPT_F16=1 on a HIP card); effect of set_f16_io on this build: %s\n",
+            std::printf("  dense mode: Flash-Next (compiled geometry) projection GEMMs, synthetic native weights %s; off = FP32-output comparison, on = Gemm::set_f16_io(true), the gfx103x production default;\n"
+                        "  prompt_f16() here: %s (gfx103x defaults on; STRATA_HIP_PROMPT_F16 overrides); effect of set_f16_io on this build: %s\n",
                         ggml_type_name(nt), dflt_on ? "on" : "off", FB_HIP_ON ? "yes (HIP)" : "none (CUDA: both columns are the same code, the ratio is the noise floor)");
             const std::vector<DenseShape> ds = dense_shapes();
             for (int T : o.tokens) {

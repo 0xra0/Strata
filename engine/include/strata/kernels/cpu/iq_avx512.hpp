@@ -18,6 +18,11 @@ void iq512_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 /// The caller checks cpu_vnni_ok(); falls back to iq512_gu_rows without VPOPCNTDQ or for IQ2_S.
 void iq512_exact_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                          int nt, float* const* ff, int r0, int r1);
+/// Exact CPU Down candidates: IQ4_NL keeps the default eight-lane sums and
+/// uses 256-bit EVEX VNNI; IQ3_XXS/IQ3_S retain the linked AVX2 dot order.
+/// The caller checks cpu_vnni_ok(), format support and first-use parity.
+void iq512_exact_down_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n,
+                           const void* const* act, int nt, float* const* out, int r0, int r1);
 /// out[t][r] = w_r . a[t], rows [r0, r1).
 void iq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                 float* const* out, int r0, int r1);

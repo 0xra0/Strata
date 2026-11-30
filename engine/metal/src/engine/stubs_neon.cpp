@@ -2,6 +2,10 @@
 // (STRATA_ROUTE_SMART / STRATA_ROUTE_SMART_V2 in verify.cpp, STRATA_HC_REQ4 in prefill.cpp).
 // Both features are opt-in (default OFF); on Metal the default path never calls these symbols,
 // and enabling them explicitly fails cleanly with the entry-point name via strata::metal_engine::missing.
+// V3 STRATA_GDN_RDNA2 / STRATA_QSA_RDNA2_LDS / STRATA_MMVQ_RDNA2_ROWS and
+// STRATA_I8_RDNA2 / STRATA_I8_RDNA2_SINGLE are internal HIP dispatches;
+// STRATA_IQ512_EXACT_DOWN is CPU-only. They add no Metal-linked entry point.
+// The grouped expert's V3 max_group_entries argument is mirrored in stubs.cpp.
 
 #include <cstdint>
 

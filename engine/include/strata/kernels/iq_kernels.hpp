@@ -94,7 +94,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups = 0);
+                           int64_t grid_groups = 0, int max_group_entries = 0);
 /// OWN-I8 (research, off by default): the same call as `native_expert_grouped` on our own int8 dot-product kernels - a tile of
 /// 64 weight rows x 32..64 entries per block, each weight sub-block decoded once per tile into int8 in shared memory, `dp4a`
 /// products, SwiGLU and the q8_1 quantization of H in the gate/up epilogue (gate/up never go to memory).  For cards with no
@@ -124,10 +124,21 @@ int native_expert_i8_few_rows_limit() noexcept;
 size_t native_expert_i8_smem_limit() noexcept;
 /// What the last `native_expert_i8` call asked its two launches for: the tile code, the dynamic shared memory passed as each launch's third argument, and each
 /// launch's own status (cudaPeekAtLastError right after it, 0 = accepted).
+struct NativeExpertI8Resources {
+    int num_regs = 0, active_blocks = 0;
+    size_t local_bytes = 0, static_shared_bytes = 0;
+    int attr_error = -1, occupancy_error = -1;   // -1: unavailable; 0: the HIP query succeeded
+    // Tile-8 diagnostic only: same compiled kernel/registers, one stage less dynamic LDS.
+    // No kernel is launched with this hypothetical (unsafe for double-buffer code) allocation.
+    size_t half_lds_bytes = 0;
+    int half_lds_active_blocks = 0, half_lds_occupancy_error = -1;
+};
 struct NativeExpertI8Launch {
     int tile;
     size_t gu_bytes, down_bytes;
     int gu_err, down_err;
+    // Diagnostic queries only when native_expert_i8_last_launch() is called; the engine does not query these.
+    NativeExpertI8Resources gu_resources{}, down_resources{};
 };
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept;
 /// Does a launch of an empty kernel with this much dynamic shared memory run on the current device?  1 yes, 0 refused, -1 not available (a HIP build).  A
