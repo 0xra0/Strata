@@ -124,6 +124,19 @@ macro(strata_hip_prompt_tests)
     set_tests_properties(hip_prefill_decode_golden PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     list(APPEND _strata_hip_tests hip_prefill_decode_golden)
 
+    # V3: SMART v1/v2 and hybrid fail-closed parity use only a sparse tmpfs
+    # fixture. No real expert pack, cache eviction, or SSD model reads.
+    if(STRATA_BUILD_TESTS AND UNIX AND NOT APPLE)
+      set(_strata_neon_p2_synthetic "${CMAKE_CURRENT_SOURCE_DIR}/../tools/v3/test_neon_p2_synthetic.cu")
+      set_source_files_properties(${_strata_neon_p2_synthetic} PROPERTIES
+        LANGUAGE HIP INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
+      add_executable(test_neon_p2_synthetic ${_strata_neon_p2_synthetic})
+      target_link_libraries(test_neon_p2_synthetic PRIVATE strata_engine strata_hip_runtime)
+      add_test(NAME test_neon_p2_synthetic COMMAND test_neon_p2_synthetic)
+      set_tests_properties(test_neon_p2_synthetic PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
+      list(APPEND _strata_hip_tests test_neon_p2_synthetic)
+    endif()
+
 endmacro()
 
 # HIP gfx906: every CUDA source of the tree compiled as HIP

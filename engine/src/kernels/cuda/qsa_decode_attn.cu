@@ -578,7 +578,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool PAIRED_ = false, bool QLDS_ = false>
 __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ step, int n_kv_heads,
@@ -610,7 +610,20 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
         return;
     }
-    for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+#if defined(__gfx1030__)
+    constexpr bool QLDS = QLDS_ && KV_MODE == 3 && HD == 256;
+#else
+    constexpr bool QLDS = false;
+#endif
+    // Diagnostic 3: split each lane's two float4 query slices into separate 128-float halves.
+    // P(8*l+j)=4*l+(j%4)+128*(j/4) is a bijection of [0,256), preserving each float4.
+    // It spreads the score reads over all 32 dword banks. Same storage and barriers;
+    // actual bank-phase/throughput benefit must be measured on gfx1030.
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int d = i % HD;
+        const int physical = QLDS ? 4 * (d / 8) + (d & 3) + ((d & 4) << 5) : d;
+        sq[i / HD][physical] = q[(size_t) (kvh * G) * HD + i];
+    }
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -628,6 +641,11 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     // that bounds this phase (24 x 16 B per lane per cell, against the FMAs) by NC; every dot product is the same
     // expression as for a single cell, so the scores are unchanged.
     constexpr int NC = NC_;   // CUDA 2 (4 measured slower on a V100: the registers cost occupancy); HIP gfx103x 8
+#if defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)
+    constexpr bool PAIRED = PAIRED_ && G == 12 && (NC % 2) == 0;
+#else
+    constexpr bool PAIRED = false;
+#endif
     const int hd = head_of_lane(lane);
     for (int i = 0; i < CHUNK / WARPS; i += NC) {
         int cc[NC];
@@ -640,23 +658,59 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         if (all_ok) {
             float kk[NC][8];
 #pragma unroll
-            for (int j = 0; j < NC; ++j) load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+            for (int j = 0; j < NC; ++j) {
+                // V3: in each pair, lanes 16..31 call the second cell "first".  All rows
+                // were validated by all_ok; the scalar masked/tail path below is unchanged.
+                const int j_cell = PAIRED ? (j ^ ((lane >> 4) & 1)) : j;
+                load8<KV_MODE>(p, false, srow[cc[j_cell]], lane * 8, kk[j]);
+            }
             float pp[NC][16];
 #pragma unroll
             for (int h = 0; h < G; ++h) {
-                const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-                const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                // A lane-dependent register-slot -> head permutation removes the selects at
+                // xor 16/8/4.  It changes which sum a lane owns, never that sum's operands.
+                const int qh = PAIRED ? 6 * ((h / 6) ^ ((lane >> 3) & 1)) +
+                                       ((h % 6 + 3 * ((lane >> 2) & 1)) % 6) : h;
+                const float4 qa = *reinterpret_cast<const float4*>(&sq[qh][QLDS ? lane * 4 : lane * 8]);
+                const float4 qb = *reinterpret_cast<const float4*>(&sq[qh][QLDS ? 128 + lane * 4 : lane * 8 + 4]);
 #pragma unroll
                 for (int j = 0; j < NC; ++j)
                     pp[j][h] = kk[j][0] * qa.x + kk[j][1] * qa.y + kk[j][2] * qa.z + kk[j][3] * qa.w +
                                kk[j][4] * qb.x + kk[j][5] * qb.y + kk[j][6] * qb.z + kk[j][7] * qb.w;
             }
+            if constexpr (PAIRED) {
+                // Adapted from qsa_pattn's select-free two-cell reduce-scatter.  The original
+                // xor 16,8,4,2,1 butterfly order is preserved.  25 exchanges per pair instead
+                // of 32, with only four selects; the softmax and ordered V fold stay identical.
+                const bool h2 = (lane & 2) != 0;
+                const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
 #pragma unroll
-            for (int j = 0; j < NC; ++j) {
+                for (int j = 0; j < NC; j += 2) {
+                    float r[12], r6[6], r3[3];
 #pragma unroll
-                for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
-                const float sj = reduce12<DPP_>(pp[j], lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                    for (int h = 0; h < 12; ++h) r[h] = pp[j][h] + shfl_x<DPP_, 16>(pp[j + 1][h]);
+#pragma unroll
+                    for (int h = 0; h < 6; ++h) r6[h] = r[h] + shfl_x<DPP_, 8>(r[h + 6]);
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) r3[h] = r6[h] + shfl_x<DPP_, 4>(r6[h + 3]);
+                    const float x0 = (h2 ? r3[2] : r3[0]) + shfl_x<DPP_, 2>(h2 ? r3[0] : r3[2]);
+                    const float x1 = r3[1] + shfl_x<DPP_, 2>(r3[1]);
+                    const float o0 = x0 + shfl_x<DPP_, 1>(x0);
+                    const float o1 = x1 + shfl_x<DPP_, 1>(x1);
+                    if ((lane & 1) == 0) {
+                        const int c = cc[j + ((lane >> 4) & 1)];
+                        sp[hb + (h2 ? 2 : 0)][c] = o0 * scale;
+                        if (!h2) sp[hb + 1][c] = o1 * scale;
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < NC; ++j) {
+#pragma unroll
+                    for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
+                    const float sj = reduce12<DPP_>(pp[j], lane);
+                    if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                }
             }
         } else {
             for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
@@ -670,8 +724,8 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
                 float part[16];
 #pragma unroll
                 for (int h = 0; h < G; ++h) {
-                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
-                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
+                    const float4 qa = *reinterpret_cast<const float4*>(&sq[h][QLDS ? lane * 4 : lane * 8]);
+                    const float4 qb = *reinterpret_cast<const float4*>(&sq[h][QLDS ? 128 + lane * 4 : lane * 8 + 4]);
                     part[h] = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
                               k8[4] * qb.x + k8[5] * qb.y + k8[6] * qb.z + k8[7] * qb.w;
                 }
@@ -725,7 +779,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, bool PAIRED_ = false, bool QLDS_ = false>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
@@ -734,8 +788,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks,
                                                                    int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                              n_chunks, cap, scratch_stride);
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, PAIRED_, QLDS_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                                       n_chunks, cap, scratch_stride);
 }
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
@@ -963,6 +1017,49 @@ bool pre75_attn() {
 #endif
 #endif  // ready-made CUDA engine
 }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+// V3 research-only paired score reduction.  Bit-exact, but slower in the measured
+// gfx1030 batch cases: only diagnostic kernel 2 can select it; no production flag.
+bool rdna2_paired_device() {
+    if constexpr (G != 12) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached_on = false;
+    if (cached_dev != dev) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+        cached_on = prop.warpSize == 32 &&
+                    (std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 ||
+                     std::strncmp(prop.gcnArchName, "gfx1031", 7) == 0 ||
+                     std::strncmp(prop.gcnArchName, "gfx1032", 7) == 0);
+        cached_dev = dev;
+    }
+    return cached_on;
+}
+// The query LDS layout experiment is compiled and selected only on gfx1030 wave32.
+bool rdna2_qlds_device() {
+    if constexpr (G != 12) return false;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return false;
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached_on = false;
+    if (cached_dev != dev) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) != hipSuccess) return false;
+        cached_on = prop.warpSize == 32 && std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0;
+        cached_dev = dev;
+    }
+    return cached_on;
+}
+bool rdna2_qlds_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_RDNA2_LDS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    return on && rdna2_qlds_device();
+}
+#endif
 // `PRE` picks PR #540's kernel; the environment's choice is STRATA_ATTN_CHUNK.
 #if defined(__HIPCC__)
 #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M, 8, true> : attn_chunk_kernel<M>)
@@ -1022,7 +1119,9 @@ void launch_merge(int v2, const float* part_acc, const float* part_m, const floa
 
 // qsa_decode_attn_batch's chunk pass: `n_q` queries' partials into `scratch` (one stride each).  `kernel` < 0 is the
 // environment's choice (lane cell, gfx906 swizzle, STRATA_ATTN_DAILY / PR #540); 0 is attn_chunk_kernel and 1 PR #540's
-// kernel where it is built (the parity harness: never the environment).
+// kernel where it is built; 2 is V3's paired k8v4 score reduction on gfx1030/1/2,
+// 3 is V3's split-float4 query LDS layout on gfx1030 (otherwise kernel 1).
+// Explicit choices never consult the environment.
 void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                          int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, cudaStream_t st, int kernel) {
     const int kv_mode = pools.k_q4 != nullptr ? 2 : (pools.k_q != nullptr && pools.v_q4 != nullptr ? 3
@@ -1036,7 +1135,7 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
 #if defined(STRATA_ATTN_PRE75_BUILT)
-    const bool pre = kernel < 0 ? pre75_attn() : kernel == 1;
+    const bool pre = kernel < 0 ? pre75_attn() : kernel >= 1;
 #endif
     // S25: STRATA_ATTN_LANECELL=1 - the score phase one cell per thread (bit-identical scores, no shuffle reductions)
     const bool lane_cell = kernel < 0 && lane_cell_attn();
@@ -1096,6 +1195,16 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
         attn_chunk_q8_v3_kernel<<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                           scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else
+#endif
+#if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT) && !defined(STRATA_HIP_GFX906)
+    if (kv_mode == 3 && ((kernel == 3 && rdna2_qlds_device()) ||
+                         (kernel < 0 && pre && rdna2_qlds_on())))
+        attn_chunk_kernel_pre75<3, 8, true, false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps,
+            (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else if (kv_mode == 3 && kernel == 2 && rdna2_paired_device())
+        attn_chunk_kernel_pre75<3, 8, true, true><<<grid, THREADS, 0, st>>>(q, pools, ids, steps,
+            (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
 #endif
     if (kv_mode == 3)
@@ -1334,6 +1443,12 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
                                                           scale, part_acc, part_m, part_l, n_chunks, 0, 0);
     else
 #endif
+#if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT) && !defined(STRATA_HIP_GFX906)
+    if (kv_mode == 3 && pre75_attn() && rdna2_qlds_on())
+        attn_chunk_kernel_pre75<3, 8, true, false, true><<<grid, THREADS, 0, st>>>(q, pools, ids, step,
+            (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);
+    else
+#endif
     if (kv_mode == 3)
         STRATA_ATTN_CHUNK(3)<<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, 0, 0);
@@ -1361,10 +1476,30 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
+        !q || !ids || !steps || !pools.page_table || (daily_chunk < 0 || daily_chunk > 3)) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }
+#if defined(__HIPCC__) && defined(STRATA_ATTN_PRE75_BUILT) && !defined(STRATA_HIP_GFX906)
+    // Test-only introspection once per variant, outside all steady-state timing.
+    static thread_local bool printed[4] = {};
+    if (daily_chunk >= 1 && !printed[daily_chunk] && attn_kv_mode(pools) == 3) {
+        printed[daily_chunk] = true;
+        if (rdna2_paired_device()) {
+            const auto kernel = daily_chunk == 3 ? attn_chunk_kernel_pre75<3, 8, true, false, true> :
+                                daily_chunk == 2 ? attn_chunk_kernel_pre75<3, 8, true, true> :
+                                                   attn_chunk_kernel_pre75<3, 8, true, false>;
+            const void* const address = reinterpret_cast<const void*>(kernel);
+            hipFuncAttributes attrs{};
+            const int attr_error = (int) hipFuncGetAttributes(&attrs, address);
+            int active = 0;
+            const int occupancy_error = attr_error ? -1 : (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &active, address, THREADS, 0);
+            std::fprintf(stderr, "QSA diagnostic mode=%d regs=%d private=%zu staticLDS=%zu blocks=%d query=%d/%d\n",
+                         daily_chunk, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes, active, attr_error, occupancy_error);
+        }
+    }
+#endif
     launch_chunks_batch(q, pools, ids, steps, cap, s, scratch, n_q, (cudaStream_t) stream, daily_chunk);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

@@ -1674,6 +1674,37 @@ bool q8_v70_launch(const typename F::Block* w, const Q81Block* x, float* y, int 
     }
 }
 #endif
+// V3 gfx1030: at five to eight verification columns, Q6_K's two-row
+// instantiation carries two independent accumulator sets. The one-row kernel
+// keeps the identical per-output block traversal, cross-warp sum and XOR tree.
+// Only measured SC geometry is selected: NC6..8 for large projections, NC5..8
+// for the 512-row K/V. Large NC5 did not improve in ABBA and keeps its old kernel.
+// This is independent of B6 row tiling.
+static bool rdna2_mmvq_rows1_on() {
+#if defined(__HIPCC__)
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_MMVQ_RDNA2_ROWS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!enabled) return false;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    static thread_local int checked = -1;
+    static thread_local bool supported = false;
+    if (checked != dev) {
+        cudaDeviceProp p{};
+        supported = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                    std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
+                    (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':') &&
+                    p.warpSize == 32;
+        checked = dev;
+    }
+    return supported;
+#else
+    return false;
+#endif
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1699,7 +1730,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    if ((rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
+    bool rdna2_rows1 = false;
+    if constexpr (std::is_same_v<F, Q6KTraits> && NCOLS >= 5 && NCOLS <= 8) {
+        rdna2_rows1 = n_in == 2560 &&
+            (n_out == 512 || (NCOLS >= 6 &&
+             (n_out == 6144 || n_out == 10240 || n_out == 12288))) &&
+            rdna2_mmvq_rows1_on();
+    }
+    if ((rows1 || rdna2_rows1 || q8_0_rows1<F>(n_in, n_out)) && n_in / F::DIV >= F::BPI) {
         if (s26_tsum_on()) launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, true, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         else launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1, false, false>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out, no_w2, no_y2);
         return;

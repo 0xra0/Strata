@@ -9060,13 +9060,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6921,
+     "line": 6953,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6967,
+     "line": 6999,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -9133,7 +9133,7 @@
    "last_date": "2026-11-26",
    "status": "opt-in",
    "owner": "kernels/native_grouped_parity.cpp",
-   "note": "[reviewed] Users run STRATA_EXP_MODE=8 on sm_75; mode 4 measured slower; documented tuning mode. [_issues_dump/2197.md:564]",
+   "note": "[reviewed] Users run STRATA_EXP_MODE=8 on sm_75; mode 4 measured slower; documented tuning mode. [_issues_dump/2197.md:564] V3 mode 10 is opt-in and preserves the existing mode-9 accuracy contract: gfx1030 singleton specialization only for gate/up types 18/21/22 and down types 20/42 when the caller supplies max_group_entries=1. Unknown/larger bounds and unsupported pairs use the existing fallback. Verify and MTP supply real token bounds; capacity is never treated as the active count. See reports/v3/VALIDATION_SAFETY.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -10958,6 +10958,34 @@
    "status": "default",
    "owner": "prefill",
    "note": "[auto] on by default for some GPU architectures only (gfx12 src/core/arch_defaults.cpp:44=2; gfx1151 src/core/arch_defaults.cpp:70=2); opt-in elsewhere; the variable overrides it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_RDNA2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3133,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "prefill",
+   "note": "V3 research, default OFF. Literal 1 selects exact DPP recurrence with four-token staging; literal 2 selects eight-token staging. Requires gfx1030 Wave32, existing STRATA_GDN_HEAD=1 and no serial-head override. Other values retain existing PP dispatch. Preserves the original state/FP32/FP16 arithmetic contract. See reports/v3/VALIDATION_SAFETY.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -16193,6 +16221,156 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8_RDNA2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7270,
+     "backend": "cuda-hip",
+     "fn": "i8_env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 265
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 367
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 375
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 377
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 385
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 396
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 403
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 418
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 423
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 425
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 493
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 496
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 516
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 548
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 590
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 665
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 683
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 708
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "V3 research, default OFF (integer parser, enabled only when parsed value equals 1). Exact packed unpack/sign arithmetic for eligible RDNA2 OWN-I8 paths; preserves tile selection, dot terms and floating-point accumulation order. The existing supported-format/device guards remain in force. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_I8_RDNA2_SINGLE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7258,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 386
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 389
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 614
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 617
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 715
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v3",
+   "note": "V3 research, default OFF; only literal 1 enables it. On eligible gfx1030/gfx1031/gfx1032, changes an already-resolved tile-8 OWN-I8 call to the exact 128x128 single-LDS-buffer kernel only for IQ3_XXS/IQ3_S gate-up and IQ4_NL/Q2_0 down. Smaller tiles, unsupported types and shared-memory fallbacks stay unchanged. STRATA_I8_TM=10 is the diagnostic selector. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8_SM70",
    "backends": [
     "cuda-hip"
@@ -16286,27 +16464,89 @@
    ],
    "reads": [
     {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 203,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7160,
+     "line": 7223,
      "backend": "cuda-hip",
      "fn": "i8_env_int"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 321
+     "line": 206
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 324
+     "line": 209
     },
     {
      "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 387
+     "line": 211
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 352
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 355
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 401
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 417
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 469
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 482
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 557
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 591
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 594
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 613
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 618
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 636
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 673
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 685
     }
    ],
    "engine_defaults": [],
@@ -16321,7 +16561,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels",
-   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. Unset: chosen by the entries per expert.",
+   "note": "Research OWN-I8 tile selection; unset/0=auto, ordinary values keep existing behavior. Value 8 selects the 128x128 tile. V3 value 9 is the rejected 64x64 diagnostic for eligible RDNA2 IQ3_XXS/IQ3_S plus Q2_0/IQ4_NL: exact but slower. Value 10 is the exact 128x128 single-buffer diagnostic for the same types. Both pass through ordinary tile-8 normalization and shared-memory fallback; they do not force unsupported layouts. STRATA_I8_RDNA2_SINGLE=1 is the default-OFF production opt-in for already-selected tile-8 calls. See reports/v3/VALIDATION_SAFETY.md.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18790,6 +19030,34 @@
    "note": "Retired in 0.2.16 (own-stack step 10): read only in llama.cpp's MMQ build path, which left the tree; the setting is no longer read. [reviewed] Documented =1/2 int8 kernel for IQ4 experts, \"each is off unless you set it\". [docs/DETAILS.md:1082]",
    "retire_after": "",
    "retired_in": "0.2.16"
+  },
+  {
+   "name": "STRATA_IQ512_EXACT_DOWN",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/native_expert.cpp",
+     "line": 865,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "V3 research, default OFF; literal 1 additionally requires CPU VNNI support and first-use exact parity. Uses AVX-512 exact Down for IQ4_NL with at least 2 tokens only when its existing grouped path is eligible, IQ3_XXS with at least 2 tokens, and IQ3_S with at least 3 tokens; requires zero tail offset. Q2_0 and singleton cases keep the old production dispatch. This is not the rejected IQ4NL_PAIR_ROWS experiment. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_IQ512_EXACT_GU",
@@ -25430,6 +25698,34 @@
    "note": "Retired in 0.2.13 (cleanup 4.5, batch B): code removed, the setting is no longer read. Evidence: [checked] Aligned weight-load prefetch in the wide Q6_K kernel (SYCL only): STRATA_MMVQ_PF=2/3/4/6 slower everywhere (qkv 70.8 -> 79.3 at PF 3), existing unaligned variants 2-4x slower (phaseA-tests/notes-intel-quants.md:212). Default 0, undocumented, not set by launch code; sycl/src/kernels/cuda/native_mmvq.dp.cpp:1712.",
    "retire_after": "",
    "retired_in": "0.2.13"
+  },
+  {
+   "name": "STRATA_MMVQ_RDNA2_ROWS",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 1686,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "kernels",
+   "note": "V3 research, default OFF; literal 1 selects the existing exact one-row/four-wave Q6_K kernel on gfx1030 Wave32 at K=2560. For N=6144/10240/12288 it applies only to internal NC=6..8; for N=512 it applies to NC=5..8. It preserves the float reduction order. Other formats, approximate dispatch, B6 overrides and large-N NC=5 remain unchanged. Internal chunks of larger windows can also match. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
   },
   {
    "name": "STRATA_MMVQ_RPW",
@@ -40942,6 +41238,34 @@
    "status": "rollback",
    "owner": "prefill",
    "note": "[reviewed] STRATA_QSA_FUSE_NR default on; exact fusion with parity test. [notes-strix-pf.md:10]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_RDNA2_LDS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1057,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "strata-v3",
+   "note": "V3 research, default OFF; literal 1 enables the exact query-LDS permutation in the existing pre75 QSA attention path only on gfx1030 Wave32, G=12 and k8v4. Global memory addresses, score/softmax/value arithmetic and existing multislot/other fast paths are unchanged. Diagnostic and production-entry parity include boundary cases; write canaries alone do not prove absence of invalid reads. See reports/v3/VALIDATION_SAFETY.md.",
    "retire_after": "",
    "retired_in": ""
   },

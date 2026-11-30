@@ -2,6 +2,10 @@
 // native_expert_grouped on the same synthetic blobs and the same q8_1 activations.  GPU, no model.
 //
 //     build/native_i8_parity              the checks (a ctest)
+//     build/native_i8_parity --rdna2-bench  same-buffer exact parity and ABBA timing (no model / SSD reads)
+//     build/native_i8_parity --rdna2-tile-bench 64x64 tile ABBA, unpack fixed at 0 and 1 in separate pairs
+//     build/native_i8_parity --rdna2-resources same-kernel occupancy at one-stage LDS (query only)
+//     build/native_i8_parity --rdna2-single-bench [--groups=128] single-buffer ABBA vs explicit tile 8
 //
 // Both paths compute the same quantized dot (int8 weights x q8_1 activations, the formats' own scales): they differ only where the grouped
 // kernels truncate an integer division inside the dot (IQ2_XS / IQ2_S / IQ2_XXS / IQ3_XXS: `/ 8`, `/ 4`, `/ 2`) and in the order of the float
@@ -9,7 +13,9 @@
 // bench: tests/cuda/prefill_expert_paths_bench.cpp).  Per call: every output row of an active entry is finite and written, rows no entry
 // maps to are untouched (the NaN pattern is still there), and three runs of the same call give the same bits (the tile order never changes a sum).
 // Every gate/up format of the kernel with both down formats; groups of 0, 1, 31..33, 47..49, 63..65 and 130 entries (zero-entry groups too),
-// the three tile sizes (STRATA_I8_TM = 2, 3, 4), scattered destinations, random tokens, stale scratch.
+// all ordinary tiles (STRATA_I8_TM = 2, 3, 4, 8) plus diagnostics 9/10 vs explicit 8,
+// scattered destinations, random tokens, stale scratch.
+// V3 also toggles STRATA_I8_RDNA2 on the same inputs and requires byte-for-byte equal output (including untouched NaN rows).
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -22,6 +28,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace k = strata::kernels;
@@ -168,10 +175,10 @@ struct Setup {
         ck(cudaMemcpy(tok, tk_v.data(), tk_v.size() * 4, cudaMemcpyHostToDevice), "tok");
         return ng;
     }
-    std::vector<float> result(bool i8, int junk, cudaStream_t s) {
+    std::vector<float> result(bool i8, int junk, cudaStream_t s, int cap_groups = -1) {
         ck(cudaMemsetAsync(out, 0xFF, out_floats * 4, s), "memset");   // (on the same stream: a legacy-stream cudaMemset is not ordered against a non-blocking stream)
         ck(cudaMemsetAsync(scr, junk, scr_bytes, s), "memset");
-        if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap, cap, xq8, scr, out, s);
+        if (i8) k::native_expert_i8(L, ptr, start, n, dst, tok, cap_groups < 0 ? cap : cap_groups, cap, xq8, scr, out, s);
         else k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, 0);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> o(out_floats);
@@ -186,6 +193,29 @@ void set_env(const char* name, const char* value) {
 #else
     setenv(name, value, 1);
 #endif
+}
+
+// Preserve the caller's research tile setting, including the unset state.
+struct I8TileEnvRestore {
+    bool present = false;
+    std::string value;
+    I8TileEnvRestore() {
+        if (const char* old = std::getenv("STRATA_I8_TM")) { present = true; value = old; }
+    }
+    ~I8TileEnvRestore() {
+        if (present) set_env("STRATA_I8_TM", value.c_str());
+        else {
+#ifdef _WIN32
+            _putenv_s("STRATA_I8_TM", "");
+#else
+            unsetenv("STRATA_I8_TM");
+#endif
+        }
+    }
+};
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
 uint64_t hash_bits(const std::vector<float>& v) {
@@ -232,6 +262,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
     std::vector<float> ref_h;
     for (int pass = 0; pass < 3; ++pass) {   // 0, 1: the int8 kernel (twice), 2: the grouped reference
         const bool i8 = pass < 2;
+        set_env("STRATA_I8_RDNA2", pass == 1 ? "1" : "0");
         float* out = i8 ? out_i8 : out_ref;
         ck(cudaMemsetAsync(out, 0xFF, (size_t) S.cap * (size_t) H * 4, s), "memset out");
         ck(cudaMemsetAsync(i8 ? scr_i8 : scr_ref, pass == 1 ? 0x7F : 0, i8 ? (size_t) S.cap * gu_row * 4 : k::native_expert_scratch_bytes(S.cap, FF), s), "memset scr");
@@ -261,7 +292,7 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
     }
     ++calls;
     bool fail = false;
-    if (hash_bits(got[0]) != hash_bits(got[1])) { std::printf("  carved tm %d: the bits changed between runs  FAIL\n", tm); fail = true; }
+    if (!same_bits(got[0], got[1])) { std::printf("  carved tm %d: RDNA2 unpack changed the bits  FAIL\n", tm); fail = true; }
     double e2 = 0, r2 = 0;
     for (int r = 0; r < S.cap && !fail; ++r)
         for (int64_t col = 0; col < H; ++col) {
@@ -333,16 +364,67 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                 S.plan_sizes(sizes, base, rng);
                 set_env("STRATA_I8_N8", "0");   // the 16-entry slices: the reference of the bit check below, whatever the class default is
                 const auto ref = S.result(false, 0x00, s);
+                set_env("STRATA_I8_RDNA2", "0");
                 const auto a = S.result(true, 0x00, s);
                 const auto b = S.result(true, 0x7F, s);
                 const auto c = S.result(true, 0x00, s);
+                const int base_tile = k::native_expert_i8_last_launch().tile;
                 ++calls;
                 bool fail = false;
                 if (hash_bits(a) != hash_bits(b) || hash_bits(a) != hash_bits(c)) { std::printf("  tm %d base %d: the bits changed between runs  FAIL\n", tm, base); fail = true; }
+                set_env("STRATA_I8_RDNA2", "1");
+                const auto r2_exact = S.result(true, 0x7F, s);
+                set_env("STRATA_I8_RDNA2", "0");
+                if (!same_bits(a, r2_exact)) { std::printf("  tm %d base %d: RDNA2 unpack changed the bits  FAIL\n", tm, base); fail = true; }
+                // The production flag must preserve every result, and must not
+                // change unsupported formats or a prior smaller/fallback tile.
+                const bool single_type = (gu == 18 || gu == 21) && (dt == 20 || dt == 42);
+                std::vector<float> normal_single[2];
+                int normal_tile[2] = {};
+                for (const int unpack : {0, 1}) {
+                    set_env("STRATA_I8_RDNA2", unpack ? "1" : "0");
+                    set_env("STRATA_I8_RDNA2_SINGLE", "1");
+                    normal_single[unpack] = S.result(true, 0x7F, s);
+                    normal_tile[unpack] = k::native_expert_i8_last_launch().tile;
+                    set_env("STRATA_I8_RDNA2_SINGLE", "0");
+                    if (!same_bits(a, normal_single[unpack]) ||
+                        ((!single_type || base_tile != 8) && normal_tile[unpack] != base_tile)) {
+                        std::printf("  tm %d base %d unpack %d: normal single flag changed bits/unsupported tile FAIL\n", tm, base, unpack);
+                        fail = true;
+                    }
+                }
+                set_env("STRATA_I8_RDNA2", "0");
+                if (tm == 8 && single_type) {
+                    // Includes empty groups, 63/64/65 and 128/129 tails, offset
+                    // entry ranges, shuffled destinations and stale scratch.
+                    for (const int candidate_tm : {9, 10}) {
+                        set_env("STRATA_I8_TM", std::to_string(candidate_tm).c_str());
+                        for (const int unpack : {0, 1}) {
+                            set_env("STRATA_I8_RDNA2", unpack ? "1" : "0");
+                            const auto candidate = S.result(true, 0x7F, s);
+                            if (candidate_tm == 10 && (!same_bits(normal_single[unpack], candidate) ||
+                                normal_tile[unpack] != k::native_expert_i8_last_launch().tile)) {
+                                std::printf("  tm %d base %d unpack %d: normal single flag differs from diagnostic 10 FAIL\n", tm, base, unpack);
+                                fail = true;
+                            }
+                            if (!same_bits(a, candidate)) {
+                                std::printf("  tm %d vs %d base %d unpack %d: diagnostic tile changed the bits  FAIL\n",
+                                            tm, candidate_tm, base, unpack);
+                                fail = true;
+                            }
+                        }
+                    }
+                    set_env("STRATA_I8_TM", std::to_string(tm).c_str());
+                    set_env("STRATA_I8_RDNA2", "0");
+                }
                 if (tm <= 4) {   // tile codes 2-4 also run as 8-entry slices (STRATA_I8_N8=1): the same terms in the same order, so the same bits
                     set_env("STRATA_I8_N8", "1");
                     const auto d8 = S.result(true, 0x7F, s);
+                    set_env("STRATA_I8_RDNA2", "1");
+                    const auto d8_r2 = S.result(true, 0x7F, s);
+                    set_env("STRATA_I8_RDNA2", "0");
                     set_env("STRATA_I8_N8", "0");
+                    if (!same_bits(a, d8_r2)) { std::printf("  tm %d base %d: RDNA2 N8 unpack changed the bits  FAIL\n", tm, base); fail = true; }
                     if (hash_bits(a) != hash_bits(d8)) { std::printf("  tm %d base %d: 8-entry slices (N8) changed the bits  FAIL\n", tm, base); fail = true; }
                 }
                 std::vector<char> active((size_t) S.cap, 0);
@@ -392,9 +474,253 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     g_fail += bad;
 }
 
+// Hot synthetic expert tiles only: all weights and activations are generated in RAM, uploaded once,
+// then the exact same buffers are timed in A B B A order.  Event timing includes all three OWN-I8
+// launches, but excludes generation, transfers, and output validation.  The working set is reported.
+void bench_rdna2(cudaStream_t s) {
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_TM", "0");
+    set_env("STRATA_I8_N8", "-1");
+    std::mt19937 rng(20261127);
+    constexpr int groups = 16, warm = 8, iters = 40, rounds = 3;
+    std::printf("RDNA2 OWN-I8: default tile, %d groups, %d x ABBA, %d calls/arm; byte-exact required\n", groups, rounds, iters);
+    for (const auto& types : std::vector<std::pair<int, int>>{{18, 42}, {18, 20}, {21, 42}, {22, 42}, {23, 20}, {42, 42}}) {
+        const auto layout = k::native_expert_layout(types.first, types.second, 2560, 640);
+        if (!k::native_expert_i8_supported(layout)) { ++g_skipped; continue; }
+        for (const int rows : {32, 64, 128, 320}) {
+            Setup S(types.first, types.second, 2560, 640, groups * rows / 8, 8, groups, rng, s);
+            S.plan_sizes(std::vector<int>(groups, rows), 0, rng);
+            set_env("STRATA_I8_RDNA2", "0");
+            const auto a = S.result(true, 0, s, groups);
+            const auto resource_a = k::native_expert_i8_last_launch();
+            set_env("STRATA_I8_RDNA2", "1");
+            const auto b = S.result(true, 0x7F, s, groups);
+            const auto resource_b = k::native_expert_i8_last_launch();
+            const bool exact = same_bits(a, b);
+            ++g_run;
+            if (!exact) {
+                std::printf("%-8s/%-7s rows/expert=%3d: byte parity FAIL\n", name_of(types.first), name_of(types.second), rows);
+                ++g_fail;
+                continue;
+            }
+            auto call = [&] {
+                k::native_expert_i8(S.L, S.ptr, S.start, S.n, S.dst, S.tok, groups, S.cap, S.xq8, S.scr, S.out, s);
+            };
+            cudaEvent_t begin, end;
+            ck(cudaEventCreate(&begin), "event begin");
+            ck(cudaEventCreate(&end), "event end");
+            double total[2] = {};
+            int count[2] = {};
+            for (int round = 0; round < rounds; ++round) {
+                for (const int mode : {0, 1, 1, 0}) {
+                    set_env("STRATA_I8_RDNA2", mode ? "1" : "0");
+                    for (int i = 0; i < warm; ++i) call();
+                    ck(cudaEventRecord(begin, s), "event start");
+                    for (int i = 0; i < iters; ++i) call();
+                    ck(cudaEventRecord(end, s), "event end");
+                    ck(cudaEventSynchronize(end), "event wait");
+                    float ms = 0;
+                    ck(cudaEventElapsedTime(&ms, begin, end), "event elapsed");
+                    total[mode] += (double) ms / iters;
+                    ++count[mode];
+                }
+            }
+            const auto launch = k::native_expert_i8_last_launch();
+            const double base = total[0] / count[0], candidate = total[1] / count[1];
+            std::printf("%-8s/%-7s rows/expert=%3d entries=%4d weights=%.2f MiB tile=%d: base=%.4f ms rdna2=%.4f ms speedup=%.4fx exact=PASS\n",
+                        name_of(types.first), name_of(types.second), rows, S.cap, S.slot * (double) groups / (1024.0 * 1024.0),
+                        launch.tile, base, candidate, base / candidate);
+            const auto print_resources = [](const char* name, const k::NativeExpertI8Launch& launch) {
+                const auto& gu = launch.gu_resources;
+                const auto& down = launch.down_resources;
+                std::printf("  %s resources: GU regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d; "
+                            "Down regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
+                            name, gu.num_regs, gu.local_bytes, gu.static_shared_bytes, launch.gu_bytes, gu.active_blocks,
+                            gu.attr_error, gu.occupancy_error, down.num_regs, down.local_bytes, down.static_shared_bytes,
+                            launch.down_bytes, down.active_blocks, down.attr_error, down.occupancy_error);
+            };
+            print_resources("base", resource_a);
+            print_resources("rdna2", resource_b);
+            ck(cudaEventDestroy(begin), "event destroy");
+            ck(cudaEventDestroy(end), "event destroy");
+        }
+    }
+    set_env("STRATA_I8_RDNA2", "0");
+}
+
+// Tile shape alone, once with the old unpack and once with the V3 unpack.
+// Both arms use the same allocated weights, routes and activations.
+void bench_rdna2_tile(cudaStream_t s, bool single = false, int groups = 16) {
+    const I8TileEnvRestore restore_tm;
+    const int candidate_tm = single ? 10 : 9;
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_TM", "8");   // explicit 8 vs 9/10; do not compare a different auto tile
+    set_env("STRATA_I8_N8", "-1");
+    std::mt19937 rng(20261128);
+    constexpr int warm = 8, iters = 40, rounds = 3;
+    if (groups != 16 && !(single && groups == 128)) {
+        std::fprintf(stderr, "bounded single-buffer bench permits only 16 or 128 groups\n"); ++g_fail; return;
+    }
+    const std::vector<int> row_counts = groups == 128 ? std::vector<int>{320} : std::vector<int>{96, 128, 320};
+    std::printf("RDNA2 OWN-I8 %s: %d groups, %d x ABBA, %d calls/arm; explicit TM=8 vs %d, unpack held fixed per pair\n",
+                single ? "128x128 single buffer" : "64x64 tile", groups, rounds, iters, candidate_tm);
+    std::vector<std::pair<int, int>> pairs{{18, 42}, {18, 20}, {21, 42}};
+    if (single) pairs.emplace_back(21, 20);   // completes actual model coverage of all 19 eligible layers
+    for (const auto& types : pairs) {
+        for (const int rows : row_counts) {
+            const auto L = k::native_expert_layout(types.first, types.second, 2560, 640);
+            const size_t entries = (size_t) groups * rows;
+            const size_t output_bytes = entries * 2560 * sizeof(float);
+            // Three simultaneous parity images at most; source activations and
+            // per-expert generation buffers are conservatively added, though the
+            // constructor frees those before parity. Never allocate cache pressure.
+            const size_t host_bound = 3 * output_bytes + entries / 8 * 2560 * sizeof(float) +
+                4 * L.bytes + entries * 32 + 8 * 1024 * 1024;
+            if (host_bound > (size_t) 1536 * 1024 * 1024) {
+                std::fprintf(stderr, "synthetic host bound exceeds 1.5 GiB\n"); ++g_fail; return;
+            }
+            Setup S(types.first, types.second, 2560, 640, groups * rows / 8, 8, groups, rng, s);
+            const size_t gpu_bytes = S.slot * groups + 2 * entries / 8 * (2560 / 32) * 36 +
+                S.scr_bytes + output_bytes + entries * 20 + 4096;
+            std::printf("  fixture %s/%s groups=%d rows=%d: weights=%.2f MiB host_bound=%.2f MiB GPU_buffers=%.2f MiB\n",
+                        name_of(types.first), name_of(types.second), groups, rows,
+                        S.slot * (double) groups / (1024 * 1024), host_bound / (1024.0 * 1024), gpu_bytes / (1024.0 * 1024));
+            S.plan_sizes(std::vector<int>(groups, rows), 0, rng);
+            for (const int unpack : {0, 1}) {
+                set_env("STRATA_I8_RDNA2", unpack ? "1" : "0");
+                set_env("STRATA_I8_TM", "8");
+                const auto a = S.result(true, 0, s, groups);
+                const auto ra = k::native_expert_i8_last_launch();
+                set_env("STRATA_I8_TM", std::to_string(candidate_tm).c_str());
+                const auto b = S.result(true, 0x7F, s, groups);
+                const auto rb = k::native_expert_i8_last_launch();
+                if (ra.tile != 8 || rb.tile != candidate_tm) {
+                    std::printf("%-8s/%-7s rows/expert=%3d unpack=%d: explicit 8/%d unavailable (got %d/%d), SKIP\n",
+                                name_of(types.first), name_of(types.second), rows, unpack, candidate_tm, ra.tile, rb.tile);
+                    ++g_skipped;
+                    continue;
+                }
+                ++g_run;
+                if (!same_bits(a, b)) {
+                    std::printf("%-8s/%-7s rows/expert=%3d unpack=%d: TM=%d byte parity FAIL\n",
+                                name_of(types.first), name_of(types.second), rows, unpack, candidate_tm);
+                    ++g_fail;
+                    continue;
+                }
+                if (single) {
+                    // At these >=96-entry shapes, production auto resolves to 8.
+                    // Verify the normal opt-in selects exactly diagnostic 10.
+                    set_env("STRATA_I8_TM", "0");
+                    set_env("STRATA_I8_RDNA2_SINGLE", "1");
+                    const auto normal = S.result(true, 0x7F, s, groups);
+                    const auto normal_launch = k::native_expert_i8_last_launch();
+                    set_env("STRATA_I8_RDNA2_SINGLE", "0");
+                    set_env("STRATA_I8_TM", "10");
+                    if (normal_launch.tile != 10 || !same_bits(b, normal)) {
+                        std::printf("%-8s/%-7s rows/expert=%3d unpack=%d: normal single flag differs from diagnostic 10 FAIL\n",
+                                    name_of(types.first), name_of(types.second), rows, unpack);
+                        ++g_fail;
+                        continue;
+                    }
+                }
+                auto call = [&] {
+                    k::native_expert_i8(S.L, S.ptr, S.start, S.n, S.dst, S.tok, groups, S.cap, S.xq8, S.scr, S.out, s);
+                };
+                cudaEvent_t begin, end;
+                ck(cudaEventCreate(&begin), "tile event begin");
+                ck(cudaEventCreate(&end), "tile event end");
+                double total[2] = {};
+                int count[2] = {};
+                for (int round = 0; round < rounds; ++round) {
+                    for (const int mode : {0, 1, 1, 0}) {
+                        set_env("STRATA_I8_TM", mode ? std::to_string(candidate_tm).c_str() : "8");
+                        for (int i = 0; i < warm; ++i) call();
+                        ck(cudaEventRecord(begin, s), "tile event start");
+                        for (int i = 0; i < iters; ++i) call();
+                        ck(cudaEventRecord(end, s), "tile event end");
+                        ck(cudaEventSynchronize(end), "tile event wait");
+                        float ms = 0;
+                        ck(cudaEventElapsedTime(&ms, begin, end), "tile event elapsed");
+                        total[mode] += (double) ms / iters;
+                        ++count[mode];
+                    }
+                }
+                const double base = total[0] / count[0], candidate = total[1] / count[1];
+                std::printf("%-8s/%-7s rows/expert=%3d entries=%4d unpack=%d tile=%d/%d: base=%.4f ms candidate=%.4f ms speedup=%.4fx exact=PASS\n",
+                            name_of(types.first), name_of(types.second), rows, S.cap, unpack, ra.tile, rb.tile,
+                            base, candidate, base / candidate);
+                const auto resources = [](const char* name, const k::NativeExpertI8Launch& l) {
+                    const auto& g = l.gu_resources; const auto& d = l.down_resources;
+                    std::printf("  %s: GU regs=%d private=%zu LDS=%zu blocks=%d query=%d/%d; Down regs=%d private=%zu LDS=%zu blocks=%d query=%d/%d\n",
+                                name, g.num_regs, g.local_bytes, l.gu_bytes, g.active_blocks, g.attr_error, g.occupancy_error,
+                                d.num_regs, d.local_bytes, l.down_bytes, d.active_blocks, d.attr_error, d.occupancy_error);
+                };
+                resources("base", ra); resources(single ? "single" : "small", rb);
+                ck(cudaEventDestroy(begin), "tile event destroy");
+                ck(cudaEventDestroy(end), "tile event destroy");
+                std::fflush(stdout);
+            }
+        }
+    }
+    set_env("STRATA_I8_RDNA2", "0");
+}
+
+// One tiny synthetic invocation per arm registers the existing kernel pointers.
+// Subsequent half-LDS occupancy queries never launch with the hypothetical size.
+void probe_rdna2_resources(cudaStream_t s) {
+    const I8TileEnvRestore restore_tm;
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_TM", "8");
+    set_env("STRATA_I8_N8", "-1");
+    std::mt19937 rng(20261129);
+    constexpr int groups = 2, rows = 128;
+    std::printf("RDNA2 resource feasibility: no timing loops; half-LDS is a query only\n");
+    for (const auto& types : std::vector<std::pair<int, int>>{{18, 42}, {21, 20}}) {
+        Setup S(types.first, types.second, 2560, 640, groups * rows / 8, 8, groups, rng, s);
+        S.plan_sizes(std::vector<int>(groups, rows), 0, rng);
+        std::vector<float> ref;
+        for (const int unpack : {0, 1}) {
+            set_env("STRATA_I8_RDNA2", unpack ? "1" : "0");
+            for (const int tile : {8, 9, 10}) {
+                set_env("STRATA_I8_TM", std::to_string(tile).c_str());
+                const auto y = S.result(true, 0x7F, s, groups);
+                const auto launch = k::native_expert_i8_last_launch();
+                if (ref.empty()) ref = y;
+                const bool exact = same_bits(ref, y);
+                if (!exact) ++g_fail;
+                const auto print = [&](const char* role, const k::NativeExpertI8Resources& r, size_t bytes) {
+                    std::printf("%-8s/%-7s unpack=%d tile=%d %s: regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d "
+                                "singleBufferLDS=%zu sameKernelBlocks=%d hypotheticalQuery=%d exact=%s\n",
+                                name_of(types.first), name_of(types.second), unpack, launch.tile, role,
+                                r.num_regs, r.local_bytes, r.static_shared_bytes, bytes, r.active_blocks,
+                                r.attr_error, r.occupancy_error, r.half_lds_bytes, r.half_lds_active_blocks,
+                                r.half_lds_occupancy_error, exact ? "PASS" : "FAIL");
+                    if (r.attr_error == -1) { ++g_skipped; return; }
+                    ++g_run;
+                    if (r.attr_error != 0 || r.occupancy_error != 0 ||
+                        (launch.tile == 8 && r.half_lds_occupancy_error != 0)) ++g_fail;
+                };
+                print("GU", launch.gu_resources, launch.gu_bytes);
+                print("Down", launch.down_resources, launch.down_bytes);
+            }
+        }
+    }
+    set_env("STRATA_I8_RDNA2", "0");
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const I8TileEnvRestore restore_tm;
+    set_env("STRATA_I8_RDNA2_SINGLE", "0");
+    const bool bench = argc == 2 && std::strcmp(argv[1], "--rdna2-bench") == 0;
+    const bool tile_bench = argc == 2 && std::strcmp(argv[1], "--rdna2-tile-bench") == 0;
+    const bool resources = argc == 2 && std::strcmp(argv[1], "--rdna2-resources") == 0;
+    const bool single_bench = argc >= 2 && std::strcmp(argv[1], "--rdna2-single-bench") == 0;
+    const bool large_groups = single_bench && argc == 3 && std::strcmp(argv[2], "--groups=128") == 0;
+    if (argc > 1 && ((!bench && !tile_bench && !resources && !single_bench) || (argc > 2 && !large_groups))) {
+        std::fprintf(stderr, "usage: native_i8_parity [--rdna2-bench|--rdna2-tile-bench|--rdna2-resources|--rdna2-single-bench [--groups=128]]\n"); return 2;
+    }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
     {   // for the log: what the device reports (the call's own limit is one of its own to find: i8_smem_limit)
@@ -420,6 +746,14 @@ int main() {
     }
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
+    if (bench || tile_bench || resources || single_bench) {
+        if (resources) probe_rdna2_resources(s);
+        else if (tile_bench || single_bench) bench_rdna2_tile(s, single_bench, large_groups ? 128 : 16);
+        else bench_rdna2(s);
+        ck(cudaStreamDestroy(s), "stream destroy");
+        std::printf("%s: %s\n", resources ? "native_i8_rdna2_resources" : "native_i8_rdna2_bench", g_fail ? "FAILED" : "all exact");
+        return g_fail ? 1 : g_run == 0 ? 77 : 0;
+    }
     std::mt19937 rng(20261112);
     for (const int gu : {16, 17, 18, 21, 22})
         for (const int dt : {20, 42}) {
@@ -444,6 +778,7 @@ int main() {
     }
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
-    std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");
+    ck(cudaStreamDestroy(s), "stream destroy");
+    std::printf("native_i8_parity: %s (RDNA2 unpack exact checks included)\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;
 }

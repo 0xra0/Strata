@@ -1829,6 +1829,8 @@ __global__ void __launch_bounds__(QTH) gdn_rec_quad2c_kernel(float* __restrict__
     }
 }
 
+#include "gdn_rdna2_exact.inc"
+
 // gdn_out_norm_kernel's body over a grid-stride walk of the (token, head) rows: the old kernel launched a 128-thread
 // block per row (T * 48 blocks; ~45 GB/s on the 8060S).  The same code per row (the same compiled arithmetic: a wave
 // per row with four values per lane rounded differently in its first xor step).
@@ -3106,9 +3108,13 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         }
         return;
     }
-    if (variant == 4 || variant == 5) {   // diagnostics: the quad recurrence's PP / two-column kernels + the norm
+    if (variant >= 4 && variant <= 7) {   // diagnostics: PP, C2, and exact gfx1030 DPP4 / DPP8 + the norm
         if (T > 0) {
-            if (variant == 5)
+            if (variant == 7)
+                gdn_rec_quad2c_dpp_kernel<8><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+            else if (variant == 6)
+                gdn_rec_quad2c_dpp_kernel<4><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+            else if (variant == 5)
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
             else
                 gdn_rec_quad_pp_kernel<<<HV * (S / QCB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
@@ -3122,7 +3128,24 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     if (variant == 1) {
         if (T > 0) {
             static const int pp = [] { const char* v = std::getenv("STRATA_GDN_PP"); return v ? std::atoi(v) : 0; }();
-            if (pp == 2)
+            // Exact opt-in, checked per device. The default PP dispatch is unchanged.
+            static const int rdna2 = [] {
+                const char* v = std::getenv("STRATA_GDN_RDNA2");
+                return v && std::strcmp(v, "1") == 0 ? 1 : v && std::strcmp(v, "2") == 0 ? 2 : 0;
+            }();
+            static strata::core::PerDeviceFlag<> rdna2_arch;
+            int device = -1;
+            const bool use_dpp = rdna2 && cudaGetDevice(&device) == cudaSuccess && rdna2_arch.get(device, [](int d) {
+                cudaDeviceProp p{};
+                return cudaGetDeviceProperties(&p, d) == cudaSuccess &&
+                       std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
+                       (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':') && p.warpSize == 32;
+            });
+            if (use_dpp && rdna2 == 2)
+                gdn_rec_quad2c_dpp_kernel<8><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+            else if (use_dpp)
+                gdn_rec_quad2c_dpp_kernel<4><<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
+            else if (pp == 2)
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
             else if (pp)
                 gdn_rec_quad_pp_kernel<<<HV * (S / QCB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);

@@ -24,6 +24,9 @@
 //
 //   qsa_merge_daily_parity [--device N]           the sweep; exit 0 when every case is bit-identical (77: no GPU)
 //   qsa_merge_daily_parity [--device N] --bench   plus each merge's time per call at target/drafter caps2051/32768
+//   qsa_merge_daily_parity --rdna2-bench         k8v4 guards / large query batches, then same-buffer ABBA
+// V3's paired full-group scores are also checked (mode 2).  Every pass checks 256-byte write canaries
+// after the case's logical q/ids/steps/scratch/output bounds, including unaligned capacities.
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -161,6 +164,7 @@ struct Harness {
     float *q = nullptr, *scratch = nullptr, *attn_old = nullptr, *attn_new = nullptr;
     int32_t *ids = nullptr, *steps = nullptr;
     int64_t max_q = 0, max_cap = 0;
+    std::vector<int32_t> resident_table, masked_table;
 
     void init(std::mt19937& rng, int64_t max_q_, int64_t max_cap_) {
         max_q = max_q_;
@@ -170,9 +174,11 @@ struct Harness {
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         std::shuffle(tab.begin(), tab.end(), rng);
+        resident_table = tab;
         for (int64_t i = 0; i < pages; ++i)
             if (rng() % 32u == 0) tab[(size_t) i] = -1;
         for (int64_t i = kHole / PS; i < (kHole + 256) / PS; ++i) tab[(size_t) i] = -1;
+        masked_table = tab;
         table = upload(tab);
         pools = make_pools(pages * H * PS, D, rng);
         q = dalloc<float>((size_t) (max_q * s.n_head * D));
@@ -190,6 +196,37 @@ struct Harness {
                        static_cast<void*>(pools.k8), static_cast<void*>(pools.v8), static_cast<void*>(pools.k8s),
                        static_cast<void*>(pools.v8s), static_cast<void*>(pools.k4), static_cast<void*>(pools.v4)})
             if (p) ck(cudaFree(p), "free harness");
+    }
+
+    void set_resident(bool resident) {
+        const auto& tab = resident ? resident_table : masked_table;
+        ck(cudaMemcpy(table, tab.data(), tab.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "page table residency");
+    }
+
+    std::vector<std::pair<void*, size_t>> guard_regions(const Case& c) const {
+        const size_t q_bytes = (size_t) c.n_q * (size_t) s.n_head * (size_t) s.head_dim * sizeof(float);
+        return {{q, q_bytes}, {ids, (size_t) c.n_q * (size_t) c.cap * sizeof(int32_t)},
+                {steps, (size_t) c.n_q * k::kStepCount * sizeof(int32_t)},
+                {scratch, (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * sizeof(float)},
+                {attn_old, q_bytes}, {attn_new, q_bytes}};
+    }
+    void mark_guards(const Case& c) {
+        for (const auto& r : guard_regions(c)) ck(cudaMemset(static_cast<uint8_t*>(r.first) + r.second, 0xA5, 256), "guard fill");
+    }
+    bool check_guards(const Case& c) const {
+        uint8_t host[256];
+        int idx = 0;
+        for (const auto& r : guard_regions(c)) {
+            ck(cudaMemcpy(host, static_cast<uint8_t*>(r.first) + r.second, sizeof(host), cudaMemcpyDeviceToHost), "guard read");
+            for (const auto byte : host) {
+                if (byte != 0xA5) {
+                    std::printf("FAIL write canary buffer %d fmt %s cap %lld n_q %d\n", idx, fmt_name(c.fmt), (long long) c.cap, c.n_q);
+                    return false;
+                }
+            }
+            ++idx;
+        }
+        return true;
     }
 
     // uploads the case's queries, selections and widths, and runs ONE chunk pass into NaN-filled scratch
@@ -211,11 +248,12 @@ struct Harness {
         ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN fill");
         ck(cudaMemset(attn_old, 0xFF, (size_t) (c.n_q * NH * D) * 4), "attn_old fill");
         ck(cudaMemset(attn_new, 0x7F, (size_t) (c.n_q * NH * D) * 4), "attn_new fill");
+        mark_guards(c);
         k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 0, nullptr);
     }
 
     // true when the two merges' outputs are bit-identical (and the original's has no NaN)
-    bool check(const Case& c, long long& nonzero) {
+    bool check(const Case& c, long long& nonzero, int candidate = 0) {
         const int64_t D = s.head_dim, NH = s.n_head;
         k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_old, c.n_q, 0, nullptr);
         k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, 1, nullptr);
@@ -268,20 +306,25 @@ struct Harness {
         // The Daily's chunk kernel on the same inputs, into NaN-filled scratch, merged by both mergers.
         bool daily_same = true;
         const size_t scratch_bytes = (size_t) k::qsa_decode_attn_scratch_floats(c.cap, s) * (size_t) c.n_q * 4;
-        ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
-        k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, 1, nullptr);
-        for (int v2 = 0; v2 < 2; ++v2) {
-            ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
-            k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, v2, nullptr);
-            ck(cudaDeviceSynchronize(), "daily chunk sync");
-            ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "daily chunk output");
-            if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
-                std::printf("FAIL Daily chunk kernel + %s differs from upstream reference\n",
-                            v2 ? "attn_merge_v2_kernel" : "attn_merge_kernel");
-                daily_same = false;
+        for (int chunk = 1; chunk <= (c.fmt == kFmtK8V4 ? 3 : 1); ++chunk) {
+            if (chunk > 1 && candidate != 0 && chunk != candidate) continue;
+            ck(cudaMemset(scratch, 0xFF, scratch_bytes), "scratch NaN refill");
+            k::qsa_decode_attn_chunks_only(q, pools.view(c.fmt, table), ids, steps, c.cap, s, scratch, c.n_q, chunk, nullptr);
+            for (int v2 = 0; v2 < 2; ++v2) {
+                ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
+                k::qsa_decode_attn_merge_only(steps, c.cap, s, scratch, attn_new, c.n_q, v2, nullptr);
+                ck(cudaDeviceSynchronize(), "daily / paired chunk sync");
+                ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "daily / paired chunk output");
+                if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+                    size_t first = 0;
+                    while (first < n && std::memcmp(&a[first], &b[first], 4) == 0) ++first;
+                    std::printf("FAIL chunk mode %d + merge %d differs: fmt=%s cap=%lld n_q=%d first=%zu\n",
+                                chunk, v2, fmt_name(c.fmt), (long long) c.cap, c.n_q, first);
+                    daily_same = false;
+                }
             }
         }
-        return same && nan == 0 && entry_same && daily_same;
+        return check_guards(c) && same && nan == 0 && entry_same && daily_same;
     }
 };
 
@@ -351,16 +394,98 @@ void bench(Harness& hx, std::mt19937& rng) {
     ck(cudaEventDestroy(e0), "destroy event");
     ck(cudaEventDestroy(e1), "destroy event");
 }
+// The local gfx103x production route is already the NC=8/DPP pre75 kernel.  Measure
+// candidate 2 (paired scores) or 3 (query LDS layout) against that kernel (1), not the slower upstream (0).
+// Resident and masked tables use identical physical allocations; no model file is opened.
+bool bench_rdna2(Harness& hx, std::mt19937& rng, bool timing, int candidate = 2) {
+    long long cases = 0, failures = 0, nonzero_total = 0;
+    for (const bool resident : {false, true}) {
+        hx.set_resident(resident);
+        for (const int cap : {1, 2, 63, 64, 65, 127, 128, 129, 2051, 2112}) {
+            for (const int n_q : {1, 6, 128, 256}) {
+                for (const bool mixed : {false, true}) {
+                    Case c{kFmtK8V4, cap, n_q, {}};
+                    const int32_t widths[] = {-1, 0, 1, cap - 1, cap};
+                    for (int i = 0; i < n_q; ++i) c.widths.push_back(mixed ? widths[i % 5] : cap);
+                    hx.prepare(c, rng);
+                    long long nz = 0;
+                    if (!hx.check(c, nz, candidate)) ++failures;
+                    nonzero_total += nz;
+                    ++cases;
+                }
+            }
+        }
+    }
+    std::printf("RDNA2 k8v4 candidate=%d boundaries: %lld cases, %lld failures, %lld nonzero values; write canaries checked\n",
+                candidate, cases, failures, nonzero_total);
+    if (failures || nonzero_total == 0) return false;
+    if (!timing) return true;
+
+    constexpr int rounds = 2, warm = 5, iters = 25;
+    std::printf("RDNA2 k8v4 timing: %d x ABBA, %d calls/arm, same buffers, warm outside timing; all times us\n", rounds, iters);
+    std::printf("candidate=%d; resident cap n_q | chunk_base chunk_candidate speedup | full_base full_candidate speedup\n", candidate);
+    cudaEvent_t begin, end;
+    ck(cudaEventCreate(&begin), "event begin");
+    ck(cudaEventCreate(&end), "event end");
+    for (const bool resident : {true, false}) {
+        hx.set_resident(resident);
+        for (const int cap : {2051, 2112}) {
+            for (const int n_q : {1, 4, 6, 64, 128, 256}) {
+                Case c{kFmtK8V4, cap, n_q, std::vector<int32_t>((size_t) n_q, 2051)};
+                hx.prepare(c, rng);
+                long long nz = 0;
+                if (!hx.check(c, nz, candidate)) { ++failures; continue; }
+                double avg[2][2] = {};
+                for (int full = 0; full < 2; ++full) {
+                    int count[2] = {};
+                    for (int round = 0; round < rounds; ++round) {
+                        for (const int mode : {0, 1, 1, 0}) {
+                            auto call = [&] {
+                                k::qsa_decode_attn_chunks_only(hx.q, hx.pools.view(kFmtK8V4, hx.table), hx.ids,
+                                    hx.steps, c.cap, hx.s, hx.scratch, c.n_q, mode ? candidate : 1, nullptr);
+                                if (full) k::qsa_decode_attn_merge_only(hx.steps, c.cap, hx.s, hx.scratch,
+                                    hx.attn_new, c.n_q, 0, nullptr);
+                            };
+                            for (int i = 0; i < warm; ++i) call();
+                            ck(cudaEventRecord(begin, nullptr), "event record begin");
+                            for (int i = 0; i < iters; ++i) call();
+                            ck(cudaEventRecord(end, nullptr), "event record end");
+                            ck(cudaEventSynchronize(end), "event wait");
+                            float ms = 0;
+                            ck(cudaEventElapsedTime(&ms, begin, end), "event elapsed");
+                            avg[full][mode] += (double) ms * 1000.0 / iters;
+                            ++count[mode];
+                        }
+                    }
+                    avg[full][0] /= count[0];
+                    avg[full][1] /= count[1];
+                }
+                if (!hx.check_guards(c)) ++failures;
+                std::printf("%d %d %d | %.3f %.3f %.4fx | %.3f %.3f %.4fx\n", (int) resident, cap, n_q,
+                            avg[0][0], avg[0][1], avg[0][0] / avg[0][1],
+                            avg[1][0], avg[1][1], avg[1][0] / avg[1][1]);
+            }
+        }
+    }
+    ck(cudaEventDestroy(begin), "event destroy");
+    ck(cudaEventDestroy(end), "event destroy");
+    return failures == 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     int device = 0;
-    bool do_bench = false;
+    bool do_bench = false, rdna2_bench = false, rdna2_parity = false, qlds_bench = false, qlds_parity = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        else if (std::strcmp(argv[i], "--rdna2-bench") == 0) rdna2_bench = true;
+        else if (std::strcmp(argv[i], "--rdna2-parity") == 0) rdna2_parity = true;
+        else if (std::strcmp(argv[i], "--rdna2-qlds-bench") == 0) qlds_bench = true;
+        else if (std::strcmp(argv[i], "--rdna2-qlds-parity") == 0) qlds_parity = true;
         else if (std::strcmp(argv[i], "--device") == 0 && i + 1 < argc) device = std::atoi(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench]\n");
+            std::fprintf(stderr, "usage: qsa_merge_daily_parity [--device N] [--bench] [--rdna2-bench|--rdna2-parity|--rdna2-qlds-bench|--rdna2-qlds-parity]\n");
             return 2;
         }
     }
@@ -376,6 +501,25 @@ int main(int argc, char** argv) {
 
     std::mt19937 rng(20261004u);
     Harness hx;
+    if (rdna2_bench || rdna2_parity || qlds_bench || qlds_parity) {
+        const int candidate = qlds_bench || qlds_parity ? 3 : 2;
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        const bool supported = prop.warpSize == 32 && hx.s.n_head == 12 * hx.s.n_head_kv &&
+            (std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 || std::strncmp(prop.gcnArchName, "gfx1031", 7) == 0 ||
+             std::strncmp(prop.gcnArchName, "gfx1032", 7) == 0);
+        if (!supported || (candidate == 3 && std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0)) {
+            std::puts("SKIP: RDNA2 research requires wave32/G=12; paired gfx1030/1/2, Q LDS gfx1030");
+            return 77;
+        }
+#else
+        std::puts("SKIP: RDNA2 paired scores are HIP only");
+        return 77;
+#endif
+        hx.init(rng, 256, 2112);
+        const bool ok = bench_rdna2(hx, rng, rdna2_bench || qlds_bench, candidate);
+        std::printf("qsa_rdna2_%s: %s\n", candidate == 3 ? "qlds" : "paired", ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
     hx.init(rng, 7, 32768);
 
     // 1023 / 1024 / 1025 and 16383 / 16385: the v2 merge's U = 16 chunks x 64 cells block edges

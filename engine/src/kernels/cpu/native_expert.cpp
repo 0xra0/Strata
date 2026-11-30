@@ -155,6 +155,58 @@ bool x512_one_ok(int type) {
     return ok;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// Bind the opt-in Down implementation to the actual linked arithmetic before
+// using it. The steady row loop only checks a cached local static, not a mutex.
+bool validate_exact_down(int type) {
+    const Tr tr = traits(type);
+    const Tr ta = traits(type == 20 ? kTQ8_0 : kTQ8_K);
+    if (!tr.has_dot() || !ta.has_from_float() ||
+        (type != 20 && !iq512x_supported(type))) return false;
+    constexpr int rows = 12, width = 8;
+    uint32_t seed = 20261127u + (uint32_t) type;
+    auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+    const std::vector<int> lengths = type == 20 ? std::vector<int>{32,96,768}
+                                               : std::vector<int>{256,768,2048};
+    for (int n : lengths) {
+        const size_t rb = row_size_of(type, n), bb = type_size_of(type);
+        const size_t ab = row_size_of(type == 20 ? kTQ8_0 : kTQ8_K, n);
+        std::vector<uint8_t> w(rows * rb), act(width * ab);
+        for (auto& b : w) b = (uint8_t) rnd();
+        for (size_t p = 0; p < w.size(); p += bb) { w[p] = 0x66; w[p+1] = 0x2e; }
+        const void* ap[width];
+        float *gp[width], *rp[width];
+        std::vector<float> got(width * rows), ref(width * rows), x(n);
+        for (int t = 0; t < width; ++t) {
+            for (auto& v : x) v = ((float) (rnd() % 2001) - 1000.f) * 0.001f;
+            ta.from_float(x.data(), act.data() + t * ab, n);
+            ap[t] = act.data() + t * ab;
+            gp[t] = got.data() + t * rows; rp[t] = ref.data() + t * rows;
+        }
+        for (int nt : {1,2,3,4,5,6,7,8}) {
+            iq512_exact_down_rows(type, w.data(), rb, n, ap, nt, gp, 0, rows);
+            if (type == 20) iq4nl256_down_rows(w.data(), rb, n, ap, nt, rp, 0, rows);
+            else for (int t = 0; t < nt; ++t)
+                for (int r = 0; r < rows; ++r) tr.dot(n, &rp[t][r], w.data() + r * rb, ap[t]);
+            if (std::memcmp(got.data(), ref.data(), nt * rows * sizeof(float))) {
+                std::fprintf(stderr, "strata: exact CPU Down type %d rejected: linked arithmetic differs (n=%d, nt=%d)\n", type, n, nt);
+                return false;
+            }
+        }
+    }
+    std::fprintf(stderr, "strata: exact CPU Down type %d active (opt-in, first-use bit parity passed)\n", type);
+    return true;
+}
+bool exact_down_ok(int type) {
+    switch (type) {
+        case 20: { static const bool ok = validate_exact_down(20); return ok; }
+        case 18: { static const bool ok = validate_exact_down(18); return ok; }
+        case 21: { static const bool ok = validate_exact_down(21); return ok; }
+        default: return false;
+    }
+}
+#endif
+
 // 0.2.12: the 512-bit Q5_0 down rows (q50_512_down_rows) take the type only if, on synthetic blocks (even and odd block counts, three tokens), they
 // give the bits of ggml-cpu's dot on this build.
 // The same check for the fused gate/up rows (iq512_fused_gu_rows) of an i-quant type: ggml-cpu's dot, SwiGLU included, bit for bit.
@@ -808,6 +860,24 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
     static const int mt_min = [] { const char* e = std::getenv("STRATA_IQ_MT_MIN"); return e ? std::atoi(e) : 2; }();
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool exact_down = [] {
+        const char* e = std::getenv("STRATA_IQ512_EXACT_DOWN");
+        return e && e[0] == '1' && e[1] == '\0' && cpu_vnni_ok();
+    }();
+    // IQ4_NL substitutes only the existing grouped path: below mt_min or in
+    // singleton-invariant mode its linked-dot arithmetic remains untouched.
+    const bool exact_iq4 = f.d_type == 20 && iq4nl_mt && nt >= mt_min &&
+        (Arithmetic == NativeArithmetic::Default || mt_min <= 1);
+    // Seven-worker DRAM-arena measurements: singleton IQ3 regresses, and
+    // IQ4 singleton / IQ3_S nt=2 gains are too small for stable adoption.
+    const bool exact_down_width = (exact_iq4 && nt >= 2) ||
+                                  (f.d_type == 18 && nt >= 2) || (f.d_type == 21 && nt >= 3);
+    if (exact_down && exact_down_width && f.tail_off == 0 && exact_down_ok(f.d_type)) {
+        iq512_exact_down_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        return;
+    }
+#endif
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return v != nullptr && std::atoi(v) != 0; }();
     // Both multi-token kernels below are /arch:AVX2 translation units (kq_avx2.cpp and iq_avx2.cpp),
     // so a CPU without AVX2 has to reach ggml-cpu's vec_dot instead - same reasoning as the gate/up

@@ -1,7 +1,9 @@
 // src/kernels/fused_gr_bench.cpp - fused_gr_read_multi: the AMD fast kernels (STRATA_GR_FAST) against the old
 // ones, bit for bit on every output (lo, rs, inject, mixed, the in-place R), and each one's time.
 //
-//     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
+//     build/fused_gr_bench [iters] [T min] [T max] [cold sets] [--req8]
+// --req8: resident synthetic production HC_REQ8 (int8 codes + FP32/32 scales), cold sets must be 0.
+// This mode compares two repetitions of the same kernel path, not a fast-path speedup.
 // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
 #include "strata/kernels/fused_gr.hpp"
@@ -54,6 +56,33 @@ static std::vector<uint8_t> q8_0_of_bf16(const std::vector<uint16_t>& w, size_t 
     return out;
 }
 
+// Match WeightTable::load_hc_q8 (core/weights.cpp): exact BF16 expansion,
+// amax/127 in FP32, and nearbyint with the process rounding mode. The codes
+// and scales are separate arrays; these are NOT the GGUF Q8_0 blocks above.
+static void req8_of_bf16(const std::vector<uint16_t>& w, std::vector<int8_t>& q,
+                        std::vector<float>& scales) {
+    q.resize(w.size());
+    scales.resize(w.size() / 32);
+    for (size_t b = 0; b < scales.size(); ++b) {
+        float src[32], amax = 0.f;
+        for (int j = 0; j < 32; ++j) {
+            const uint32_t bits = (uint32_t) w[b * 32 + j] << 16;
+            std::memcpy(&src[j], &bits, 4);
+            amax = std::max(amax, std::fabs(src[j]));
+        }
+        const float d = amax / 127.f, id = d > 0.f ? 1.f / d : 0.f;
+        scales[b] = d;
+        for (int j = 0; j < 32; ++j) q[b * 32 + j] = (int8_t) std::nearbyint(src[j] * id);
+    }
+}
+
+static void req8_check(cudaError_t e, const char* what) {
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "REQ8 %s: %s\n", what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
 int main(int argc, char** argv) {
     // the bench's contract is the default kernels' bitwise hashes; the split read (a default on a 12.0 card since 0.2.7) is another summation order
 #if defined(_WIN32)
@@ -66,6 +95,15 @@ int main(int argc, char** argv) {
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
     const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
+    const bool req8 = argc > 5 && std::strcmp(argv[5], "--req8") == 0;
+    if (argc > 5 && (!req8 || argc > 6)) {
+        std::fprintf(stderr, "usage: fused_gr_bench [iters] [T min] [T max] [cold sets] [--req8]\n");
+        return 2;
+    }
+    if (req8 && (iters <= 0 || t_lo < 1 || t_hi > TM || t_lo > t_hi || cold_sets != 0)) {
+        std::fprintf(stderr, "--req8 requires iters > 0, 1 <= T min <= T max <= %d, and cold sets = 0\n", TM);
+        return 2;
+    }
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -96,6 +134,25 @@ int main(int argc, char** argv) {
     cudaMemcpy(dwd, wd.data(), wd.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwu, wu.data(), wu.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dwi, wi.data(), wi.size() * 2, cudaMemcpyHostToDevice);
+    int8_t *req_d = nullptr, *req_u = nullptr;
+    float *req_sd = nullptr, *req_su = nullptr;
+    if (req8) {
+        auto upload = [](const std::vector<uint16_t>& w, int8_t*& codes, float*& scales) {
+            std::vector<int8_t> q;
+            std::vector<float> sc;
+            req8_of_bf16(w, q, sc);
+            req8_check(cudaMalloc((void**) &codes, q.size()), "allocate codes");
+            req8_check(cudaMalloc((void**) &scales, sc.size() * sizeof(float)), "allocate scales");
+            req8_check(cudaMemcpy(codes, q.data(), q.size(), cudaMemcpyHostToDevice), "upload codes");
+            req8_check(cudaMemcpy(scales, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice), "upload scales");
+        };
+        upload(wd, req_d, req_sd);
+        upload(wu, req_u, req_su);
+        const char* rdna = std::getenv("STRATA_GR_RDNA");
+        std::printf("REQ8 synthetic: production-format int8 weights + FP32/32 scales; s_down/s_up nonnull, injection BF16; STRATA_GR_RDNA=%s\n",
+                    rdna ? rdna : "unset");
+        std::printf("REQ8 resident total: same-path repeat0/repeat1, minimum of 3 event-timed rounds; no speedup claim, no model I/O, no weight rotation\n");
+    }
     cudaStream_t s;
     cudaStreamCreate(&s);
     cudaEvent_t e0, e1;
@@ -110,19 +167,29 @@ int main(int argc, char** argv) {
                     a[t].R = dR + (size_t) t * D; a[t].R_out = dR + (size_t) t * D; a[t].apply = apply;
                     a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
                     a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = inject ? dwi : nullptr;
+                    if (req8) {
+                        a[t].w_down = reinterpret_cast<const uint16_t*>(req_d);
+                        a[t].w_up = reinterpret_cast<const uint16_t*>(req_u);
+                        a[t].s_down = req_sd; a[t].s_up = req_su;
+                    }
                     a[t].lo = dlo + (size_t) t * LR; a[t].rs = drs + (size_t) t * HC;
                     a[t].inject_out = dio + (size_t) t * HC; a[t].mixed = dmix + (size_t) t * N;
                 }
                 std::vector<float> out[2];
+                bool finite = true;
                 for (int f = 0; f < 2; ++f) {
                     cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
                     cudaMemset(dlo, 0xff, (size_t) TM * LR * 4);
                     cudaMemset(drs, 0xff, (size_t) TM * HC * 4);
                     cudaMemset(dio, 0xff, (size_t) TM * HC * 4);
                     cudaMemset(dmix, 0xff, (size_t) TM * N * 4);
-                    K::fused_gr_set_fast(f);
+                    K::fused_gr_set_fast(req8 ? 0 : f);
                     K::fused_gr_read_multi(a, T, dxn, s);
-                    cudaStreamSynchronize(s);
+                    const cudaError_t sync_error = cudaStreamSynchronize(s);
+                    if (req8) {
+                        req8_check(sync_error, "parity synchronize");
+                        req8_check(cudaGetLastError(), "parity launch");
+                    }
                     auto& o = out[f];
                     o.resize((size_t) TM * (D + LR + HC + HC + N));
                     float* p = o.data();
@@ -131,27 +198,50 @@ int main(int argc, char** argv) {
                     cudaMemcpy(p, drs, (size_t) TM * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) TM * HC;
                     cudaMemcpy(p, dio, (size_t) TM * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) TM * HC;
                     cudaMemcpy(p, dmix, (size_t) TM * N * 4, cudaMemcpyDeviceToHost);
+                    if (req8) {
+                        auto all_finite = [&](size_t at, size_t n) {
+                            for (size_t i = 0; i < n; ++i) if (!std::isfinite(o[at + i])) return false;
+                            return true;
+                        };
+                        finite = finite && all_finite(0, (size_t) T * D)
+                            && all_finite((size_t) TM * D, (size_t) T * LR)
+                            && all_finite((size_t) TM * (D + LR), (size_t) T * HC)
+                            && (!inject || all_finite((size_t) TM * (D + LR + HC), (size_t) T * HC))
+                            && all_finite((size_t) TM * (D + LR + HC + HC), (size_t) T * N);
+                    }
                 }
                 const bool same = std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0;
                 double us[2] = {1e30, 1e30};
                 for (int round = 0; round < 3; ++round)
                     for (int f = 0; f < 2; ++f) {
-                        K::fused_gr_set_fast(f);
+                        K::fused_gr_set_fast(req8 ? 0 : f);
+                        if (req8) req8_check(cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice), "reset timed input");
                         for (int i = 0; i < 20; ++i) K::fused_gr_read_multi(a, T, dxn, s);
                         cudaEventRecord(e0, s);
                         for (int i = 0; i < iters; ++i) K::fused_gr_read_multi(a, T, dxn, s);
                         cudaEventRecord(e1, s);
-                        cudaEventSynchronize(e1);
+                        const cudaError_t timed_error = cudaEventSynchronize(e1);
+                        if (req8) req8_check(timed_error, "timed synchronize");
                         float ms = 0;
                         cudaEventElapsedTime(&ms, e0, e1);
                         us[f] = std::fmin(us[f], 1e3 * ms / iters);
                     }
                 unsigned long long h = 1469598103934665603ull;   // FNV-1a of the outputs: compare across runs (env switches)
                 for (size_t b = 0; b < out[0].size() * 4; ++b) h = (h ^ ((const unsigned char*) out[0].data())[b]) * 1099511628211ull;
-                std::printf("T %d apply %d inject %d | old %6.1f us  fast %6.1f us | %s | hash %016llx\n", T, apply, inject,
-                            us[0], us[1], same ? "bitwise equal" : "DIFFERS", h);
-                if (!same) ++failures;
+                if (req8)
+                    std::printf("REQ8 T %d apply %d inject %d | repeat0 %6.1f us repeat1 %6.1f us | %s | finite %s | hash %016llx\n",
+                                T, apply, inject, us[0], us[1], same ? "bitwise equal" : "DIFFERS", finite ? "PASS" : "FAIL", h);
+                else
+                    std::printf("T %d apply %d inject %d | old %6.1f us  fast %6.1f us | %s | hash %016llx\n", T, apply, inject,
+                                us[0], us[1], same ? "bitwise equal" : "DIFFERS", h);
+                if (!same || !finite) ++failures;
             }
+    if (req8) {
+        req8_check(cudaFree(req_d), "free down codes"); req8_check(cudaFree(req_u), "free up codes");
+        req8_check(cudaFree(req_sd), "free down scales"); req8_check(cudaFree(req_su), "free up scales");
+        std::printf("fused_gr_bench REQ8: %d differing/nonfinite\n", failures);
+        return failures ? 1 : 0;
+    }
     {   // the Q8_0 read against the bf16 read: relative RMS error of lo / mixed / R / inject, and the q8_1 image against mixed
         const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
         uint8_t *dqd, *dqu, *dqm; unsigned* dcnt;

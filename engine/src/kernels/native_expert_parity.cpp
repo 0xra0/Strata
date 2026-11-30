@@ -3,6 +3,7 @@
 //     build/native_expert_parity <shard.gguf> [layer ...]     real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...      random weights quantized by ggml (e.g. q4_K/q5_1)
 //     build/native_expert_parity --synthetic [--bench] GU/DOWN ...   --bench adds a decode micro-number per pair
+//     build/native_expert_parity --exp10-parity / --exp10-bench   gfx1030 mode 9/10 exact, fixed VRAM weights
 //     build/native_expert_parity --q5_1-min                   the Q5_1 min term on crafted activations
 //     (the CPU-only checks of the trellis kernels, AVX2 / AVX-512 / scalar, are in tq_cpu_parity)
 //
@@ -632,6 +633,209 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     return blob;
 }
 
+// EXP_MODE=10: exact TN=1 versus mode 9's TN=4 on the SAME fixed VRAM weights.
+// All data is synthetic. No GGUF, SSD read, cache drop, or forced GPU cache eviction.
+// The largest pool is 30 experts, so these warm timings are not an E2E throughput prediction.
+int check_exp10(cudaStream_t stream, bool timings) {
+    namespace k = strata::kernels;
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    int device = 0, count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0 ||
+        cudaGetDevice(&device) != cudaSuccess) {
+        std::printf("EXP10: skipped, no HIP device\n");
+        return 77;
+    }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, device) != cudaSuccess ||
+        std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0) {
+        std::printf("EXP10: skipped, requires gfx1030\n");
+        return 77;
+    }
+#else
+    (void) stream;
+    (void) timings;
+    std::printf("EXP10: skipped, requires HIP gfx1030\n");
+    return 77;
+#endif
+    const auto ck = [](cudaError_t error, const char* what) {
+        if (error != cudaSuccess) {
+            std::fprintf(stderr, "EXP10 %s: %s\n", what, cudaGetErrorString(error));
+            std::exit(2);
+        }
+    };
+    // Prefix entries and inactive capacity deliberately break any cap_entries / top-k inference.
+    constexpr int pool = 30, tokens = 11, prefix = 3, cap = prefix + pool * 8 + 5;
+    constexpr int out_rows = cap + 7, guard = 256;
+    const size_t out_bytes = (size_t) out_rows * H * sizeof(float);
+    const size_t scratch_bytes = k::native_expert_scratch_bytes(cap, FF);
+    std::printf("EXP10 %lld x %lld: fixed warm VRAM pool, no transfers timed; output + full scratch bit-exact\n",
+                (long long) H, (long long) FF);
+    k::native_grouped_set_v1(false);
+    int failures = 0, cases = 0;
+    const int pairs[][2] = {{18, 20}, {18, 42}, {21, 20}, {21, 42}, {22, 20}, {22, 42},
+                            {23, 20}, {18, 8}};  // unchanged GU and down fallback formats too
+    for (const auto& pair : pairs) {
+        const auto L = k::native_expert_layout(pair[0], pair[1], H, FF);
+        if (!k::native_expert_supported(pair[0], pair[1], H, FF) || !L.bytes) {
+            std::fprintf(stderr, "EXP10 unsupported dimensions or pair %d/%d\n", pair[0], pair[1]);
+            ++failures;
+            continue;
+        }
+        struct Buffers {
+            std::vector<void*> ptrs;
+            ~Buffers() { for (void* p : ptrs) cudaFree(p); }
+        } buffers;
+        const auto alloc = [&](size_t bytes) {
+            void* ptr = nullptr;
+            ck(cudaMalloc(&ptr, bytes), "malloc");
+            buffers.ptrs.push_back(ptr);
+            return ptr;
+        };
+        auto* dpool = (uint8_t*) alloc((size_t) pool * L.bytes);
+        auto* dx = (float*) alloc((size_t) tokens * H * sizeof(float));
+        void* dxq = alloc((size_t) tokens * H / 32 * 36);
+        auto* scratch_raw = (uint8_t*) alloc(scratch_bytes + 2 * guard);
+        void* scratch = scratch_raw + guard;
+        auto* out_raw = (uint8_t*) alloc(out_bytes + 2 * guard);
+        auto* out = (float*) (out_raw + guard);
+        auto* dptr = (unsigned long long*) alloc((pool + 2) * sizeof(unsigned long long));
+        auto* dstart = (int32_t*) alloc((pool + 3) * sizeof(int32_t));
+        auto* dn = (int32_t*) alloc(sizeof(int32_t));
+        auto* ddst = (int32_t*) alloc(cap * sizeof(int32_t));
+        auto* dtok = (int32_t*) alloc(cap * sizeof(int32_t));
+        std::mt19937 rng(4100 + pair[0] * 53 + pair[1]);
+        std::vector<uint8_t> blob(L.bytes);
+        // Every code is valid for these native formats; each block starts with a finite fp16 scale.
+        const auto rows = [&](int type, size_t off, size_t bytes) {
+            const int block = type == 20 || type == 8 ? 32 : type == 42 ? 64 : 256;
+            const size_t bs = k::iq_row_bytes(type, block);
+            for (size_t j = 0; j < bytes; ++j) blob[off + j] = (uint8_t) rng();
+            for (size_t j = 0; j < bytes; j += bs) {
+                const uint16_t scale = (uint16_t) (((2 + rng() % 6) << 10) | (rng() & 1023));
+                std::memcpy(blob.data() + off + j, &scale, sizeof scale);
+            }
+        };
+        rows(L.gu_type, 0, L.up_off);
+        rows(L.gu_type, L.up_off, L.down_off - L.up_off);
+        rows(L.d_type, L.down_off, L.bytes - L.down_off);
+        // Distinct physical expert blobs, fixed throughout every mode-9/mode-10 A/B arm.
+        const uint8_t first_code = blob[2];
+        for (int e = 0; e < pool; ++e) {
+            blob[2] = (uint8_t) (first_code ^ e);
+            ck(cudaMemcpy(dpool + (size_t) e * L.bytes, blob.data(), L.bytes, cudaMemcpyHostToDevice), "weights");
+        }
+        std::normal_distribution<float> normal(0.f, 0.7f);
+        std::vector<float> x((size_t) tokens * H);
+        for (float& v : x) v = normal(rng);
+        ck(cudaMemcpyAsync(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "activations");
+        k::quantize_q8_1_rows(dx, tokens, H, dxq, stream);
+        std::vector<unsigned long long> ptrs(pool + 2, 0);
+        for (int e = 0; e < pool; ++e) ptrs[e] = (unsigned long long) (dpool + (size_t) e * L.bytes);
+        ck(cudaMemcpyAsync(dptr, ptrs.data(), ptrs.size() * sizeof(ptrs[0]), cudaMemcpyHostToDevice, stream), "pointers");
+        std::vector<uint8_t> reference(out_bytes + 2 * guard), candidate(reference.size());
+        std::vector<uint8_t> ref_scratch(scratch_bytes + 2 * guard), got_scratch(ref_scratch.size());
+        cudaEvent_t begin, end;
+        ck(cudaEventCreate(&begin), "event create");
+        ck(cudaEventCreate(&end), "event create");
+        for (int groups : {10, 30}) for (int width : {1, 2, 4, 6, 8, -1, -2, -3, 0}) {
+            const int actual_groups = width == 0 ? 0 : groups;
+            const int cap_groups = groups + 2;
+            const int grid_groups = width == -2 ? 3 : 0;  // -1: TN=1 mixed sizes; -2: existing strided fallback
+            std::vector<int32_t> start(pool + 3, prefix), dst(cap, -1), tok(cap, -1), permutation(out_rows);
+            for (int r = 0; r < out_rows; ++r) permutation[r] = r;
+            std::shuffle(permutation.begin(), permutation.end(), rng);
+            int entries = prefix, actual_max = 0;
+            for (int g = 0; g < actual_groups; ++g) {
+                start[g] = entries;
+                const int size = width == -3 ? 1 : width < 0 ? g % 9 : width;
+                actual_max = std::max(actual_max, size);
+                for (int e = 0; e < size; ++e, ++entries) {
+                    dst[entries] = permutation[entries];
+                    tok[entries] = (int32_t) (rng() % tokens);
+                }
+            }
+            for (int g = actual_groups; g <= pool + 2; ++g) start[g] = entries;
+            std::vector<bool> written(out_rows, false);
+            for (int e = prefix; e < entries; ++e) written[dst[e]] = true;
+            ck(cudaMemcpyAsync(dstart, start.data(), start.size() * sizeof(start[0]), cudaMemcpyHostToDevice, stream), "starts");
+            ck(cudaMemcpyAsync(dn, &actual_groups, sizeof(actual_groups), cudaMemcpyHostToDevice, stream), "groups");
+            ck(cudaMemcpyAsync(ddst, dst.data(), dst.size() * sizeof(dst[0]), cudaMemcpyHostToDevice, stream), "destinations");
+            ck(cudaMemcpyAsync(dtok, tok.data(), tok.size() * sizeof(tok[0]), cudaMemcpyHostToDevice, stream), "tokens");
+            // width=-3 deliberately withholds the known singleton bound: mode 10 must fall back.
+            const int bound = width == -3 ? 0 : actual_max;
+            const auto launch = [&] {
+                k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap,
+                                         dxq, scratch, out, stream, grid_groups, bound);
+            };
+            const auto result = [&](int mode, int stale, std::vector<uint8_t>& result_out,
+                                    std::vector<uint8_t>* result_scratch) {
+                k::native_expert_set_mode(mode, 0);
+                ck(cudaMemsetAsync(out_raw, 0xA5, out_bytes + 2 * guard, stream), "output guards");
+                ck(cudaMemsetAsync(out, 0xFF, out_bytes, stream), "output fill");
+                ck(cudaMemsetAsync(scratch_raw, 0xA5, scratch_bytes + 2 * guard, stream), "scratch guards");
+                ck(cudaMemsetAsync(scratch, stale, scratch_bytes, stream), "scratch fill");
+                launch();
+                ck(cudaGetLastError(), "exact launch");
+                ck(cudaMemcpyAsync(result_out.data(), out_raw, result_out.size(), cudaMemcpyDeviceToHost, stream), "output read");
+                if (result_scratch)
+                    ck(cudaMemcpyAsync(result_scratch->data(), scratch_raw, result_scratch->size(), cudaMemcpyDeviceToHost, stream), "scratch read");
+                ck(cudaStreamSynchronize(stream), "exact synchronize");
+            };
+            result(9, 0xA5, reference, &ref_scratch);
+            result(10, 0xA5, candidate, &got_scratch);
+            bool ok = reference == candidate && ref_scratch == got_scratch;
+            const auto guarded = [](const std::vector<uint8_t>& data) {
+                return std::all_of(data.begin(), data.begin() + guard, [](uint8_t b) { return b == 0xA5; }) &&
+                       std::all_of(data.end() - guard, data.end(), [](uint8_t b) { return b == 0xA5; });
+            };
+            ok = guarded(reference) && guarded(candidate) && guarded(ref_scratch) && guarded(got_scratch) && ok;
+            for (int row = 0; row < out_rows; ++row) {
+                const uint8_t* bytes = candidate.data() + guard + (size_t) row * H * sizeof(float);
+                for (int64_t j = 0; j < H; ++j) {
+                    float value;
+                    std::memcpy(&value, bytes + j * sizeof(float), sizeof value);
+                    if (written[row]) ok = std::isfinite(value) && ok;
+                    else {
+                        const uint8_t* p = bytes + j * sizeof(float);
+                        ok = p[0] == 0xFF && p[1] == 0xFF && p[2] == 0xFF && p[3] == 0xFF && ok;
+                    }
+                }
+            }
+            result(10, 0x3C, candidate, nullptr);  // stale scratch must not affect an active result
+            ok = reference == candidate && ok;
+            ++cases;
+            if (!ok) ++failures;
+            std::printf("EXP10 pair=%d/%d groups=%d width=%d entries=%d cap=%d grid=%d bound=%d weights=%.2fMiB exact=%s",
+                        pair[0], pair[1], actual_groups, width, entries - prefix, cap, grid_groups, bound,
+                        (double) groups * L.bytes / (1024 * 1024), ok ? "PASS" : "FAIL");
+            if (timings && ok && actual_groups) {
+                constexpr int iters = 40, rounds = 3, warm = 8;
+                double total[2] = {};
+                for (int rep = 0; rep < rounds; ++rep) for (int arm : {0, 1, 1, 0}) {
+                    k::native_expert_set_mode(9 + arm, 0);
+                    for (int w = 0; w < warm; ++w) launch();
+                    ck(cudaEventRecord(begin, stream), "begin event");
+                    for (int i = 0; i < iters; ++i) launch();
+                    ck(cudaEventRecord(end, stream), "end event");
+                    ck(cudaEventSynchronize(end), "timing synchronize");
+                    float ms = 0;
+                    ck(cudaEventElapsedTime(&ms, begin, end), "elapsed time");
+                    total[arm] += (double) ms * 1000 / iters;
+                }
+                const double us9 = total[0] / (2 * rounds), us10 = total[1] / (2 * rounds);
+                std::printf(" mode9_us=%.3f mode10_us=%.3f speedup=%.4f", us9, us10, us9 / us10);
+            }
+            std::printf("\n");
+        }
+        ck(cudaEventDestroy(begin), "event destroy");
+        ck(cudaEventDestroy(end), "event destroy");
+    }
+    k::native_expert_set_mode(-1, 0);
+    std::printf("EXP10: %d cases, %d failures; two-sided canaries, scatter, inactive capacity, mixed/empty groups, unknown/multi-entry bound fallback\n",
+                cases, failures);
+    return failures ? 1 : 0;
+}
+
 // The Q5_1 min term.  Activations x = d * (q + 0.45) round to q, so each q8_1 block's sum of the ORIGINAL values
 // (`ds.y`, what llama.cpp CUDA multiplies the min by) exceeds d * sum(q) by 0.45 * 32 * d.  The GPU dot must take
 // the quantized sum, as ggml-cpu's vec_dot does: equal to ggml-cpu on the same blocks with s = d * sum(q), and far
@@ -913,6 +1117,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
                              "       native_expert_parity --synthetic-hadamard GU/DOWN ...   (the same, Hadamard-folded: APR)\n"
+                             "       native_expert_parity --exp10-parity / --exp10-bench   (gfx1030, synthetic only)\n"
                              "       native_expert_parity --q5_1-min\n"
                              "       native_expert_parity --bf16-embd\n"
                              "       native_expert_parity --load-check <pack> <model.gguf>  (start-up checks, no GPU load)\n"
@@ -943,6 +1148,10 @@ int main(int argc, char** argv) {
         failures += check_q5_1_min(s);
     } else if (mode == "--bf16-embd") {
         failures += check_bf16_embd(s);
+    } else if (mode == "--exp10-parity" || mode == "--exp10-bench") {
+        const int status = check_exp10(s, mode == "--exp10-bench");
+        cudaStreamDestroy(s);
+        return status;
     } else if (mode == "--synthetic" || mode == "--synthetic-hadamard") {
         // --synthetic-hadamard: the same with the layer Hadamard-folded (APR, prism.hadamard): random signs, block 128
         const bool had = mode == "--synthetic-hadamard";

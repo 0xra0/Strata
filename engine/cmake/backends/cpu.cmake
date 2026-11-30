@@ -400,6 +400,12 @@ macro(strata_cpu_native_experts)
     add_test(NAME iq512_exact_gu_test COMMAND ${CMAKE_COMMAND} -E env
              STRATA_IQ_MT_MIN=1 STRATA_IQ512_FUSED_MAX=0 STRATA_IQ512_EXACT_GU=1 $<TARGET_FILE:iq512_exact_gu_test>)
     set_tests_properties(iq512_exact_gu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # Strata v3: synthetic bit-exact CPU Down parity and DRAM-only throughput.
+    add_executable(iq512_exact_down_test src/kernels/cpu/iq512_exact_down_test.cpp)
+    target_link_libraries(iq512_exact_down_test PRIVATE strata_kernels_cpu ggml-base)
+    add_test(NAME iq512_exact_down_test COMMAND ${CMAKE_COMMAND} -E env
+             STRATA_IQ_MT_MIN=1 STRATA_IQ512_EXACT_DOWN=1 $<TARGET_FILE:iq512_exact_down_test>)
+    set_tests_properties(iq512_exact_down_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
     # a token's native expert rows are the same bits at every number of tokens that share its expert (window-invariant arithmetic)
     add_executable(native_arithmetic_parity src/kernels/cpu/native_arithmetic_parity.cpp)
     target_link_libraries(native_arithmetic_parity PRIVATE strata_kernels_cpu)

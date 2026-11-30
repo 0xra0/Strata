@@ -218,6 +218,19 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_two_pass_parity COMMAND qsa_two_pass_parity)
     set_tests_properties(qsa_two_pass_parity PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT "STRATA_SELECT_TWO_PASS=1")
   endif()
+  # V3: synthetic HIP parity, including a research-only paired score kernel.
+  # The paired kernel regressed gfx1030 throughput and is never selected in production.
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_HIP)
+    add_executable(qsa_merge_daily_parity src/kernels/qsa_merge_daily_parity.cpp)
+    target_include_directories(qsa_merge_daily_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qsa_merge_daily_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME qsa_merge_daily_parity_default COMMAND qsa_merge_daily_parity)
+    add_test(NAME qsa_merge_daily_parity_paired COMMAND qsa_merge_daily_parity --rdna2-parity)
+    add_test(NAME qsa_merge_daily_parity_qlds COMMAND qsa_merge_daily_parity --rdna2-qlds-parity)
+    set_tests_properties(qsa_merge_daily_parity_default qsa_merge_daily_parity_paired
+      qsa_merge_daily_parity_qlds PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300 RUN_SERIAL TRUE)
+    set_tests_properties(qsa_merge_daily_parity_qlds PROPERTIES ENVIRONMENT "STRATA_QSA_RDNA2_LDS=1")
+  endif()
   # QSAROWS (docs/QSAROWS.md): what the T rows of a verification window cost in a QSA layer's decode kernels at a long
   # context (block scores, top-k, attention over each row's selection, indexer append), row by row; GPU, synthetic, no
   # model.  Not in the default build: `cmake --build <dir> --target qsa_rows_bench`.
@@ -671,6 +684,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     list(APPEND _strata_hip_tests hip_gdn_chunked hip_gdn_chunked_off hip_gdn_chunked_default)
     # GDN prompt stage bench (gates + conv + recurrence, per-piece times and output/state hashes at 4K/16K/32K); a measurement
     # tool, run by hand with the STRATA_GDN_* knobs under test - no add_test
+    add_executable(hip_v3_decode_dense_bench tests/hip/v3_decode_dense_bench.cpp)
+    target_link_libraries(hip_v3_decode_dense_bench PRIVATE strata_kernels strata_hip_runtime)
+    add_test(NAME hip_v3_decode_dense_default COMMAND hip_v3_decode_dense_bench --selftest 12 13 14 21 23 8)
+    add_test(NAME hip_v3_decode_dense_rdna2 COMMAND hip_v3_decode_dense_bench --selftest 12 13 14 21 23 8)
+    set_tests_properties(hip_v3_decode_dense_default hip_v3_decode_dense_rdna2 PROPERTIES
+      SKIP_RETURN_CODE 77 TIMEOUT 180 RUN_SERIAL TRUE)
+    set_tests_properties(hip_v3_decode_dense_default PROPERTIES ENVIRONMENT "STRATA_MMVQ_RDNA2_ROWS=0")
+    set_tests_properties(hip_v3_decode_dense_rdna2 PROPERTIES ENVIRONMENT "STRATA_MMVQ_RDNA2_ROWS=1")
     add_executable(hip_gdn_stage_bench tests/hip/gdn_stage_bench.cpp)
     target_link_libraries(hip_gdn_stage_bench PRIVATE strata_prefill strata_hip_runtime)
     # #313: the RDNA3 / RDNA3.5 WMMA dense GEMMs (opt-in STRATA_WMMA_GEMM=1) against a reference

@@ -6485,18 +6485,19 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, bool RDNA2 = false>
+template<int TD, bool RDNA2 = false, int TN = LDS_NT>
 __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_dst,
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
+    static_assert(TN == 1 || TN == LDS_NT, "decode token tile must be one or the original width");
     using F = Fmt<TD>;
     constexpr bool kStageSplit = (TD == 18 || TD == 21 || (RDNA2 && TD == 42));
     constexpr int kGridN = (TD == 21) ? (RDNA2 ? 512 : 1024) : (TD == 18) ? (RDNA2 ? 256 : 512) : 1;
     __shared__ uint32_t sgrid[kGridN];
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ int sh_raw[];   // TN entries x hb blocks of q8_1
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -6523,8 +6524,8 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24);
     const bool use_sub16 = kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += TN) {
+        const int cn = min(TN, e1 - c0);
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
@@ -6612,7 +6613,8 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                         }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass8(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass8(std::integral_constant<int, 1>{}); break;
                     case 2: pass8(std::integral_constant<int, 2>{}); break;
                     case 3: pass8(std::integral_constant<int, 3>{}); break;
@@ -6670,7 +6672,8 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                         }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
                     case 3: pass16(std::integral_constant<int, 3>{}); break;
@@ -6721,7 +6724,8 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                     }
                 }
             };
-            switch (cn) {
+            if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+            else switch (cn) {
                 case 1: pass(std::integral_constant<int, 1>{}); break;
                 case 2: pass(std::integral_constant<int, 2>{}); break;
                 case 3: pass(std::integral_constant<int, 3>{}); break;
@@ -6737,13 +6741,14 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
 // bitwise the separate kernels' hq, two launches fewer per call.
 // Hoists Split<TG>::load outside the per-entry loop (j = 0..NTC-1) so multi-token verify hits decode weights ONCE
 // instead of NTC times, and supports all Unsloth K-quants, Q8_0, IQ*, Q2_0, and NVFP4 with exact tail scales.
-template<int TG, bool RDNA2 = false>
+template<int TG, bool RDNA2 = false, int TN = LDS_NT>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
                                                               const int32_t* __restrict__ n_groups,
                                                               const int32_t* __restrict__ ent_tok,
                                                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                               block_q8_1* __restrict__ hq) {
+    static_assert(TN == 1 || TN == LDS_NT, "decode token tile must be one or the original width");
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     // TG == 18 (IQ3_XXS): 256 grid (+ 256 sign masks when !RDNA2); TG == 21 (IQ3_S): 512 grid (+ 512 sign masks when !RDNA2).
@@ -6751,7 +6756,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 1024 : TG == 21 ? (RDNA2 ? 512 : 1024) : (TG == 18) ? (RDNA2 ? 256 : 512) : (TG == 17 ? 512 : 256)) : 1;
     using GT = typename std::conditional<(TG == 16 || TG == 17 || TG == 22), uint64_t, uint32_t>::type;
     __shared__ GT sgrid[kGridN];
-    __shared__ float res[LDS_NT][64];
+    __shared__ float res[TN][64];
     extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -6781,8 +6786,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += TN) {
+        const int cn = min(TN, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
@@ -6814,7 +6819,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                         }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass16(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass16(std::integral_constant<int, 1>{}); break;
                     case 2: pass16(std::integral_constant<int, 2>{}); break;
                     case 3: pass16(std::integral_constant<int, 3>{}); break;
@@ -6867,7 +6873,8 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
+                if constexpr (TN == 1) pass(std::integral_constant<int, 1>{});
+                else switch (cn) {
                     case 1: pass(std::integral_constant<int, 1>{}); break;
                     case 2: pass(std::integral_constant<int, 2>{}); break;
                     case 3: pass(std::integral_constant<int, 3>{}); break;
@@ -6917,6 +6924,31 @@ bool gfx1151_exp8(int dev) {
 #endif
 }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
+// Resource evidence for native_expert_parity's explicit mode override only; no query
+// occurs in the engine's environment-selected route or in a steady-state timed loop.
+template<int T, bool GU, int TN>
+void exp_decode_resources_once(size_t dynamic_bytes) {
+#if defined(__HIPCC__)
+    if (g_exp_mode != 9 && g_exp_mode != 10) return;
+    static bool said = false;
+    if (said) return;
+    said = true;
+    const void* kernel = [] {
+        if constexpr (GU) return reinterpret_cast<const void*>(native_gu_fused_kernel<T, true, TN>);
+        else return reinterpret_cast<const void*>(native_down_lds_kernel<T, true, TN>);
+    }();
+    hipFuncAttributes attrs{};
+    const int attr_error = (int) hipFuncGetAttributes(&attrs, kernel);
+    int active = 0;
+    const int occupancy_error = attr_error ? -1 : (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+        &active, kernel, 256, dynamic_bytes);
+    std::fprintf(stderr, "EXP decode %s type=%d TN=%d regs=%d private=%zu staticLDS=%zu dynamicLDS=%zu blocks=%d query=%d/%d\n",
+                 GU ? "GU" : "Down", T, TN, attrs.numRegs, attrs.localSizeBytes, attrs.sharedSizeBytes,
+                 dynamic_bytes, active, attr_error, occupancy_error);
+#else
+    (void) dynamic_bytes;
+#endif
+}
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
@@ -7049,7 +7081,38 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 size_t native_expert_i8_smem_limit() noexcept { return i8_smem_limit(); }
 
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept {
-    return {g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
+    NativeExpertI8Launch result{g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
+#if defined(__HIPCC__)
+    // Bench-only introspection: no HIP resource query is performed by native_expert_i8 itself.
+    const auto query = [&](const void* kernel, size_t dynamic_bytes) {
+        NativeExpertI8Resources info;
+        if (kernel == nullptr) return info;
+        hipFuncAttributes attrs{};
+        info.attr_error = (int) hipFuncGetAttributes(&attrs, kernel);
+        if (info.attr_error == 0) {
+            info.num_regs = attrs.numRegs;
+            info.local_bytes = attrs.localSizeBytes;
+            info.static_shared_bytes = attrs.sharedSizeBytes;
+            info.occupancy_error = (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &info.active_blocks, kernel, I8_NT, dynamic_bytes);
+            if (result.tile == 8) {
+                // BW=BM=128 and K=64: one W/A/scale stage is 25,600 bytes.
+                // Keep grid/sign/src storage and the exact compiled VGPR count.
+                constexpr size_t stage = 4 * (I8BSmem<18>::SZ_W + I8BSmem<18>::SZ_A +
+                                              I8BSmem<18>::SZ_R + I8BSmem<18>::SZ_D);
+                if (dynamic_bytes >= stage) {
+                    info.half_lds_bytes = dynamic_bytes - stage;
+                    info.half_lds_occupancy_error = (int) hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                        &info.half_lds_active_blocks, kernel, I8_NT, info.half_lds_bytes);
+                }
+            }
+        }
+        return info;
+    };
+    result.gu_resources = query(g_i8_last.gu_kernel, result.gu_bytes);
+    result.down_resources = query(g_i8_last.down_kernel, result.down_bytes);
+#endif
+    return result;
 }
 
 int native_expert_i8_probe_launch(size_t bytes) noexcept {
@@ -7157,7 +7220,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     block_q8_1* hq = (block_q8_1*) scratch;
     const size_t hqb = ((size_t) cap_entries * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
     int32_t* tile_off = (int32_t*) ((uint8_t*) scratch + hqb);
-    int tm = i8_env_int("STRATA_I8_TM", 0);   // research: the tile code (2, 3 or 4 rows of 16 entries per thread -> 32, 48 or 64 entries; 8 = variant B, 128 entries)
+    const int requested_tm = i8_env_int("STRATA_I8_TM", 0);   // research: 9 = rejected RDNA2 64x64, 10 = 128x128 single-buffer experiment
+    int tm = requested_tm;   // 2/3/4 = 32/48/64 entries, 8 = variant B (128 entries); ordinary 0..8 behavior is unchanged
     const int64_t avg = cap_entries / cap_groups;
     const bool b_ok = L.n_embd % 128 == 0 && L.n_ff % 64 == 0;
     const bool tm_set = tm > 0;
@@ -7179,10 +7243,32 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     if (vo.on && !tm_set) tm = strata::kernels::i8_tile_volta(tm, avg, h_ok);   // the tensor-core form from kI8hMinAvg entries an expert (i8_expert_rule.hpp)
     const size_t smem_limit = i8_smem_limit();   // a tile that does not fit the device's shared memory per block falls to the next smaller one
     while (tm > 2 && i8_smem_bytes(L.gu_type, L.d_type, tm, gg) > smem_limit) tm = tm == 8 || tm == 5 ? 4 : tm - 1;
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const char* const arch = i8_device_gcn();
+    const bool rdna2_device = std::strncmp(arch, "gfx1030", 7) == 0 ||
+        std::strncmp(arch, "gfx1031", 7) == 0 || std::strncmp(arch, "gfx1032", 7) == 0;
+    // V3 rejected diagnostic only: explicit research TM=9 requests the 64x64
+    // tile after the exact same normalization/fallback as TM=8. Never selected by auto.
+    const bool small_types = (L.gu_type == 18 || L.gu_type == 21) && (L.d_type == 20 || L.d_type == 42);
+    const size_t small_smem = L.gu_type == 18 ? I8BSmem<18, false, true>::bytes : I8BSmem<21, false, true>::bytes;
+    if (requested_tm == 9 && tm == 8 && rdna2_device && small_types && small_smem <= smem_limit) tm = 9;
+    // Default-off full-reuse single buffer. Only an already selected tile 8
+    // can change; all ordinary smaller-tile and smem fallbacks stay unchanged.
+    // TM=10 remains a diagnostic selector. The production switch accepts only "1".
+    const char* const single_env = std::getenv("STRATA_I8_RDNA2_SINGLE");
+    const bool single_requested = requested_tm == 10 || (single_env != nullptr && std::strcmp(single_env, "1") == 0);
+    const size_t single_smem = L.gu_type == 18 ? I8BSmem<18, false, false, true>::bytes : I8BSmem<21, false, false, true>::bytes;
+    if (single_requested && tm == 8 && rdna2_device && small_types && single_smem <= smem_limit) tm = 10;
+#endif
+    const int bm = tm == 8 || tm == 10 ? 128 : tm == 5 || tm == 9 ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    // V3: exact unpack and sign arithmetic, without changing the tile pick or float sums.
+    // Read dynamically so the model-free parity/ABBA bench can switch on the same device buffers.
+    a.rdna2 = i8_env_int("STRATA_I8_RDNA2", 0) == 1 && rdna2_device;
+#endif
     switch (L.gu_type) {
         case 16: i8_launch<16, true>(tm, a, s); break;
         case 17: i8_launch<17, true>(tm, a, s); break;
@@ -7241,7 +7327,8 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
-                           int64_t grid_groups) {
+                           int64_t grid_groups, int max_group_entries) {
+    (void) max_group_entries;   // other backends/layouts retain their existing launch choice
     if (cap_groups <= 0 || cap_entries <= 0) return;
     strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);   // BW-MEASURE: one grouped expert call
     if (L.n_ff % 32 != 0) { std::fprintf(stderr, "native_expert_grouped: n_ff %lld\n", (long long) L.n_ff); std::exit(1); }
@@ -7351,12 +7438,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 ggu((unsigned) ((2 * L.n_ff + gu_rows - 1) / gu_rows), (unsigned) gy);
 #if STRATA_EXP_LAYOUTS
 #if defined(STRATA_HIP_GFX906)
-    const int em0 = exp_mode();
+    const int em_requested = exp_mode();
 #else
     // CUDA: the AMD layouts launch a block row per possible group, so a call that strides (a verify window's PCIe
     // call, grid_groups 1..cap) keeps the CUDA layout: V100, 0 groups 11.3 vs 6.5 us, 1 group of 2 29.6 vs 21.3
-    const int em0 = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
+    const int em_requested = (grid_groups > 0 && grid_groups < cap_groups) ? 0 : exp_mode();
 #endif
+    // Mode 10 is an opt-in exact singleton token tile. Only an explicit caller-proven
+    // group bound of one selects it; unknown/larger bounds and other devices/formats
+    // retain mode 9. TN=1 still loops every actual entry, even if a hint is imprecise.
+    // Never infer a group bound from cap_entries / top-k: this API accepts arbitrary plans.
+    bool exp10 = false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const bool exp10_pair = (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22) &&
+                           (L.d_type == 20 || L.d_type == 42);
+    exp10 = em_requested == 10 && max_group_entries == 1 && exp10_pair &&
+            std::strncmp(i8_device_gcn(), "gfx1030", 7) == 0;
+#endif
+    const int em0 = em_requested == 10 ? 9 : em_requested;
 #endif
 #if STRATA_EXP_LAYOUTS
     const bool fused_gu = !nib_layout(L) && L.had_block == 0 && (em0 == 8 || em0 == 9) && L.n_embd <= 4096 &&
@@ -7370,8 +7469,24 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                           L.n_ff % 32 == 0;
     if (fused_gu && g_exp_phase != 2) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
-        if (em0 == 9) {
+        const bool single = exp10 && (L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22);
+        const size_t sh = (size_t) (single ? 1 : LDS_NT) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        if (single) {
+            switch (L.gu_type) {
+                case 18:
+                    exp_decode_resources_once<18, true, 1>(sh);
+                    native_gu_fused_kernel<18, true, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    break;
+                case 21:
+                    exp_decode_resources_once<21, true, 1>(sh);
+                    native_gu_fused_kernel<21, true, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    break;
+                default:
+                    exp_decode_resources_once<22, true, 1>(sh);
+                    native_gu_fused_kernel<22, true, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    break;
+            }
+        } else if (em0 == 9) {
             switch (L.gu_type) {
                 case 8:  native_gu_fused_kernel<8, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 10: native_gu_fused_kernel<10, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
@@ -7383,14 +7498,14 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 case 16: native_gu_fused_kernel<16, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 17: native_gu_fused_kernel<17, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-                case 18: native_gu_fused_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 18: exp_decode_resources_once<18, true, LDS_NT>(sh); native_gu_fused_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 20: native_gu_fused_kernel<20, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-                case 21: native_gu_fused_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                case 21: exp_decode_resources_once<21, true, LDS_NT>(sh); native_gu_fused_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 23: native_gu_fused_kernel<23, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 29: native_gu_fused_kernel<29, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 40: native_gu_fused_kernel<40, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
                 case 42: native_gu_fused_kernel<42, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
-                default: native_gu_fused_kernel<22, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
+                default: exp_decode_resources_once<22, true, LDS_NT>(sh); native_gu_fused_kernel<22, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq); break;
             }
         } else {
             switch (L.gu_type) {
@@ -7550,8 +7665,17 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               (L.d_type == 20 && (em0d == 9 ? exp9_d20_lds : !gfx1151_exp8(dev_d))));
     if ((em0d == 7 || em0d == 8 || em0d == 9) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
-        if (em0d == 9) {
+        const bool single = exp10 && (L.d_type == 20 || L.d_type == 42);
+        const size_t sh = (size_t) (single ? 1 : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        if (single) {
+            if (L.d_type == 20) {
+                exp_decode_resources_once<20, false, 1>(sh);
+                native_down_lds_kernel<20, true, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            } else {
+                exp_decode_resources_once<42, false, 1>(sh);
+                native_down_lds_kernel<42, true, 1><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            }
+        } else if (em0d == 9) {
             switch (L.d_type) {
                 case 8:  native_down_lds_kernel<8, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 12: native_down_lds_kernel<12, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
@@ -7560,11 +7684,11 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                 case 14: native_down_lds_kernel<14, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
 #endif
                 case 18: native_down_lds_kernel<18, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-                case 20: native_down_lds_kernel<20, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                case 20: exp_decode_resources_once<20, false, LDS_NT>(sh); native_down_lds_kernel<20, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 21: native_down_lds_kernel<21, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 23: native_down_lds_kernel<23, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
                 case 40: native_down_lds_kernel<40, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-                default: native_down_lds_kernel<42, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+                default: exp_decode_resources_once<42, false, LDS_NT>(sh); native_down_lds_kernel<42, true><<<gl, 256, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
             }
         } else {
             switch (L.d_type) {
