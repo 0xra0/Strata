@@ -1127,16 +1127,28 @@ uint64_t resident_sampled(const uint8_t* p, uint64_t n) {
     return n;
 }
 bool resident_sampled_n(const uint8_t* p, uint64_t n) { return resident_sampled(p, n) >= n; }
-/// The whole range with pread (a short read continues); false on an error or an end of file.
-bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
+/// The whole range with pread (a short read continues); returns false and sets *err_out on error or unexpected EOF.
+bool pread_full_err(int fd, uint8_t* dst, uint64_t n, uint64_t off, int* err_out) {
     uint64_t done = 0;
     while (done < n) {
         const ssize_t r = ::pread(fd, dst + done, (size_t) (n - done), (off_t) (off + done));
-        if (r < 0) { if (errno == EINTR) continue; return false; }
-        if (r == 0) return false;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (err_out) *err_out = errno;
+            return false;
+        }
+        if (r == 0) {
+            if (err_out) *err_out = EIO;   // unexpected EOF inside valid file range
+            return false;
+        }
         done += (uint64_t) r;
     }
+    if (err_out) *err_out = 0;
     return true;
+}
+/// The whole range with pread (a short read continues); false on an error or an end of file.
+bool pread_full(int fd, uint8_t* dst, uint64_t n, uint64_t off) {
+    return pread_full_err(fd, dst, n, off, nullptr);
 }
 }  // namespace
 #endif
@@ -1806,10 +1818,14 @@ void FileExpertSource::close() {
         const uint64_t wb = hybrid_warm_blobs_.load(std::memory_order_relaxed);
         const uint64_t db = hybrid_direct_blobs_.load(std::memory_order_relaxed);
         const uint64_t dbytes = hybrid_direct_bytes_.load(std::memory_order_relaxed);
-        if (wb + db > 0) {
-            std::fprintf(stderr, "FileExpertSource: STRATA_PF_DIRECT_HYBRID stats: warm_ram=%llu direct_ssd=%llu (%.1f MB direct, %.1f%% warm hit)\n",
+        const uint64_t fb = hybrid_fallback_blobs_.load(std::memory_order_relaxed);
+        const uint64_t errs = hybrid_io_errors_.load(std::memory_order_relaxed);
+        if (wb + db + fb + errs > 0) {
+            std::fprintf(stderr,
+                         "FileExpertSource: STRATA_PF_DIRECT_HYBRID stats: warm_ram=%llu direct_ssd=%llu (%.1f MiB direct, %.1f%% warm hit, compat_fallback=%llu, fatal_io_errors=%llu)\n",
                          (unsigned long long) wb, (unsigned long long) db, (double) dbytes / 1048576.0,
-                         100.0 * (double) wb / (double) (wb + db));
+                         (wb + db) > 0 ? 100.0 * (double) wb / (double) (wb + db) : 0.0,
+                         (unsigned long long) fb, (unsigned long long) errs);
         }
     }
     if (base_ != nullptr) munmap((void*) base_, (size_t) mapped_bytes_);
@@ -1819,6 +1835,10 @@ void FileExpertSource::close() {
     hybrid_warm_blobs_.store(0);
     hybrid_direct_blobs_.store(0);
     hybrid_direct_bytes_.store(0);
+    hybrid_fallback_blobs_.store(0);
+    hybrid_io_errors_.store(0);
+    hybrid_last_errno_.store(0);
+    test_direct_fault_errno_.store(0);
     if (fd_ >= 0) ::close(fd_);
     fd_ = -1;
 #endif
@@ -3990,60 +4010,99 @@ bool FileExpertSource::copy_blob_hybrid(int64_t layer, int64_t expert, uint8_t* 
         }
     }
     const uint64_t off = layer_offsets_[(size_t) layer] + (uint64_t) expert * bytes;
-    if (off + bytes > mapped_bytes_) return false;
+    if (off + bytes > mapped_bytes_) {
+        hybrid_last_errno_.store(ERANGE, std::memory_order_relaxed);
+        return false;
+    }
 #if defined(__linux__) && defined(O_DIRECT)
+    const int injected_err = test_direct_fault_errno_.load(std::memory_order_relaxed);
     const uint8_t* mp = base_ + (size_t) off;
-    // Fast 4-page mincore residency probe: if warm in OS page cache, read from RAM at ~30 GB/s (0 SSD I/O).
-    if (resident_sampled(mp, bytes) >= bytes) {
+    // Fast 4-page mincore residency probe: if warm in OS page cache (and not running fault injection), read from RAM.
+    if (injected_err == 0 && resident_sampled(mp, bytes) >= bytes) {
         std::memcpy(dst, mp, (size_t) bytes);
         hybrid_warm_blobs_.fetch_add(1, std::memory_order_relaxed);
         file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
         return true;
     }
-    if (direct_prefill_fd_ >= 0) {
-        constexpr uint64_t kAlign = 4096ull;
-        const uint64_t a_off = off & ~(kAlign - 1ull);
-        const size_t head = (size_t) (off - a_off);
-        const uint64_t a_len = (uint64_t) ((head + bytes + kAlign - 1ull) & ~(kAlign - 1ull));
-        if (a_off + a_len <= mapped_bytes_) {
-            const auto t0 = std::chrono::steady_clock::now();
-            bool ok = false;
-            if (head == 0 && (bytes & (kAlign - 1ull)) == 0 && (((uintptr_t) dst) & (kAlign - 1ull)) == 0) {
-                ok = pread_full(direct_prefill_fd_, dst, bytes, off);
-            } else {
-                struct AlignedScratch {
-                    uint8_t* ptr = nullptr;
-                    size_t cap = 0;
-                    ~AlignedScratch() { if (ptr) std::free(ptr); }
-                    uint8_t* ensure(size_t need) {
-                        if (cap >= need) return ptr;
-                        if (ptr) { std::free(ptr); ptr = nullptr; cap = 0; }
-                        void* p = nullptr;
-                        if (posix_memalign(&p, 4096, need) != 0 || p == nullptr) return nullptr;
-                        ptr = (uint8_t*) p;
-                        cap = need;
-                        return ptr;
-                    }
-                };
-                thread_local AlignedScratch tls;
-                uint8_t* buf = tls.ensure((size_t) a_len);
-                if (buf != nullptr && pread_full(direct_prefill_fd_, buf, a_len, a_off)) {
-                    std::memcpy(dst, buf + head, (size_t) bytes);
-                    ok = true;
-                }
+    if (direct_prefill_fd_ < 0) {
+        // O_DIRECT open was unsupported on this filesystem; safe buffered compatibility fallback.
+        hybrid_fallback_blobs_.fetch_add(1, std::memory_order_relaxed);
+        return copy_blob(layer, expert, dst);
+    }
+    constexpr uint64_t kAlign = 4096ull;
+    const uint64_t a_off = off & ~(kAlign - 1ull);
+    const size_t head = (size_t) (off - a_off);
+    const uint64_t a_len = (uint64_t) ((head + bytes + kAlign - 1ull) & ~(kAlign - 1ull));
+    if (a_off + a_len > mapped_bytes_) {
+        // Expected tail-alignment boundary at EOF: rounded 4 KiB O_DIRECT read would pass file size.
+        hybrid_fallback_blobs_.fetch_add(1, std::memory_order_relaxed);
+        return copy_blob(layer, expert, dst);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool ok = false;
+    int io_err = 0;
+    if (injected_err != 0) {
+        io_err = injected_err;
+    } else if (head == 0 && (bytes & (kAlign - 1ull)) == 0 && (((uintptr_t) dst) & (kAlign - 1ull)) == 0) {
+        ok = pread_full_err(direct_prefill_fd_, dst, bytes, off, &io_err);
+    } else {
+        struct AlignedScratch {
+            uint8_t* ptr = nullptr;
+            size_t cap = 0;
+            ~AlignedScratch() { if (ptr) std::free(ptr); }
+            uint8_t* ensure(size_t need) {
+                if (cap >= need) return ptr;
+                if (ptr) { std::free(ptr); ptr = nullptr; cap = 0; }
+                void* p = nullptr;
+                if (posix_memalign(&p, 4096, need) != 0 || p == nullptr) return nullptr;
+                ptr = (uint8_t*) p;
+                cap = need;
+                return ptr;
             }
-            if (ok) {
-                file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
-                                   std::memory_order_relaxed);
-                file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-                hybrid_direct_blobs_.fetch_add(1, std::memory_order_relaxed);
-                hybrid_direct_bytes_.fetch_add(bytes, std::memory_order_relaxed);
-                return true;
-            }
+        };
+        thread_local AlignedScratch tls;
+        uint8_t* buf = tls.ensure((size_t) a_len);
+        if (buf == nullptr) {
+            io_err = ENOMEM;
+        } else if (pread_full_err(direct_prefill_fd_, buf, a_len, a_off, &io_err)) {
+            std::memcpy(dst, buf + head, (size_t) bytes);
+            ok = true;
         }
     }
-#endif
+    if (ok) {
+        file_us_.fetch_add((uint64_t) std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count(),
+                           std::memory_order_relaxed);
+        file_read_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        hybrid_direct_blobs_.fetch_add(1, std::memory_order_relaxed);
+        hybrid_direct_bytes_.fetch_add(bytes, std::memory_order_relaxed);
+        return true;
+    }
+    hybrid_last_errno_.store(io_err, std::memory_order_relaxed);
+    // Only expected alignment / O_DIRECT-unsupported errors (EINVAL) fall back to buffered copy_blob.
+    // All device/media/handle failures (EIO, ENODEV, ENXIO, EBADF, ESTALE, ENOMEM, short EOF) FAIL CLOSED
+    // to prevent SIGBUS on an invalid/detached file mapping.
+    if (io_err == EINVAL) {
+        const uint64_t fb = hybrid_fallback_blobs_.fetch_add(1, std::memory_order_relaxed);
+        if (fb == 0) {
+            std::fprintf(stderr,
+                         "FileExpertSource: O_DIRECT returned EINVAL at layer %lld expert %lld (alignment/fs compat); "
+                         "falling back to buffered copy_blob\n",
+                         (long long) layer, (long long) expert);
+        }
+        return copy_blob(layer, expert, dst);
+    }
+    const uint64_t ec = hybrid_io_errors_.fetch_add(1, std::memory_order_relaxed);
+    if (ec < 8) {
+        std::fprintf(stderr,
+                     "FileExpertSource: FATAL O_DIRECT read failure (errno=%d: %s) at layer %lld expert %lld "
+                     "off=%llu len=%llu; failing closed without mmap fallback\n",
+                     io_err, std::strerror(io_err), (long long) layer, (long long) expert,
+                     (unsigned long long) off, (unsigned long long) bytes);
+    }
+    return false;
+#else
     return copy_blob(layer, expert, dst);
+#endif
 }
 
 bool FileExpertSource::scan_warm_bitmap(uint32_t* bits, int64_t n_layers, int64_t n_expert) const {

@@ -1146,6 +1146,8 @@ struct Stager {
     // previous layer can never take a job of this one - the expert pool's issue #29 lesson)
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
+    std::atomic<bool> failed{false};
+    std::atomic<int> fail_layer{-1}, fail_expert{-1};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -1234,6 +1236,11 @@ struct Stager {
                 uint8_t* rd[kMaxBatch];
                 size_t nr = 0;
                 core::ExpertSource* from = nullptr;
+                if (failed.load(std::memory_order_acquire)) {
+                    for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
+                    active.fetch_sub(1, std::memory_order_acq_rel);
+                    break;
+                }
                 for (int i = j; i < j + k; ++i) {
                     if (skipped[(size_t) i].load(std::memory_order_acquire)) continue;   // nothing will read it: no copy
                     const Job& jb = jobs[(size_t) i];
@@ -1242,8 +1249,14 @@ struct Stager {
                     rl[nr] = jb.l; re[nr] = jb.e; rd[nr] = buf[i % kRing]; ++nr;
                 }
                 if (nr > 0 && !from->copy_blobs(rl, re, rd, nr)) {
-                    std::fprintf(stderr, "prefill: the expert source could not copy experts %d.. of layer %d\n", re[0], rl[0]);
-                    std::abort();
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        fail_layer.store(rl[0], std::memory_order_relaxed);
+                        fail_expert.store(re[0], std::memory_order_relaxed);
+                        std::fprintf(stderr,
+                                     "prefill: FATAL expert source read failure at layer %d expert %d (failing request closed)\n",
+                                     rl[0], re[0]);
+                    }
+                    head.store((uint64_t) seen << 32, std::memory_order_release);   // stop sibling workers from issuing more I/O
                 }
                 for (int i = j; i < j + k; ++i) ready[(size_t) i].store(1, std::memory_order_release);
                 active.fetch_sub(1, std::memory_order_acq_rel);
@@ -1276,6 +1289,9 @@ struct Stager {
             skipped[i].store(0, std::memory_order_relaxed);
         }
         issued.store(0);
+        failed.store(false, std::memory_order_relaxed);
+        fail_layer.store(-1, std::memory_order_relaxed);
+        fail_expert.store(-1, std::memory_order_relaxed);
         ++gen;
         head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
@@ -1294,10 +1310,19 @@ struct Stager {
 #endif
         }
     }
-    /// Job j's bytes, in a pinned buffer (waits for the copy).
+    /// Job j's bytes, in a pinned buffer (waits for the copy); nullptr if any stager read failed (fail-closed).
     const uint8_t* wait(int j) {
-        while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+        while (!ready[(size_t) j].load(std::memory_order_acquire)) {
+            if (failed.load(std::memory_order_acquire)) return nullptr;
+            std::this_thread::yield();
+        }
+        if (failed.load(std::memory_order_acquire)) return nullptr;
         return buf[j % kRing];
+    }
+    std::string error_msg() const {
+        return "prefill: fatal storage read error while staging layer " +
+               std::to_string(fail_layer.load(std::memory_order_relaxed)) + " expert " +
+               std::to_string(fail_expert.load(std::memory_order_relaxed));
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, cudaStream_t copy) {
@@ -4735,9 +4760,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } chunk_stager_done{stream_all ? m.stager.get() : nullptr};
+        std::atomic<bool> a_failed{false};
         auto issue_until = [&](size_t limit) {
             limit = std::min(limit, seq.size());
             while (issued < limit) {
+                if (a_failed.load(std::memory_order_acquire)) return;
                 const StreamEntry& en = seq[issued];
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
@@ -4748,6 +4775,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     ++stats_.experts_dma;
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);
+                    if (hb == nullptr) { a_failed.store(true, std::memory_order_release); return; }
                     cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                     m.stager->issued_one(en.job, m.copy);
                 }
@@ -4843,7 +4871,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (rs_on) {
                     auto ops = routed_stream::make_ops(
                         [&] { return a_consumed.load(std::memory_order_acquire); },
-                        [&] { return a_stop.load(std::memory_order_acquire); },
+                        [&] { return a_stop.load(std::memory_order_acquire) || a_failed.load(std::memory_order_acquire); },
                         [&](int sl) { return cudaEventQuery(m.copied[sl]) != cudaErrorNotReady; },
                         [](const StreamEntry& en) { return en.job < 0; },
                         [&](size_t idx, int sl) {   // the copy of the loop below, unchanged
@@ -4856,6 +4884,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 ++iss_dma;
                             } else {
                                 const uint8_t* hb = m.stager->wait(en.job);
+                                if (hb == nullptr) { a_failed.store(true, std::memory_order_release); return; }
                                 cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(en.job, m.copy);
                             }
@@ -4911,6 +4940,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     } else {
                         cover(idx);   // the stager may make the issuer wait
                         const uint8_t* hb = m.stager->wait(en.job);
+                        if (hb == nullptr) { a_failed.store(true, std::memory_order_release); return; }
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
@@ -4926,9 +4956,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             issue_until((size_t) m.ring);   // layer 0's first experts, behind the embedding and the PLE
         }
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
-        auto wait_issued = [&](size_t k) {
-            if (!threaded_issue) return;
-            while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+        auto wait_issued = [&](size_t k) -> bool {
+            if (!threaded_issue) return !a_failed.load(std::memory_order_acquire);
+            while (a_issued.load(std::memory_order_acquire) <= k) {
+                if (a_failed.load(std::memory_order_acquire)) return false;
+                std::this_thread::yield();
+            }
+            return !a_failed.load(std::memory_order_acquire);
         };
         // the compute stream waits for entry k's copy: on its slot's event (`slot`, as before this switch existed), or
         // (sparse_copied) on the first recorded entry at or after it.  That event's slot cannot be re-recorded before k
@@ -5823,7 +5857,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (k > k0) {
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
-                                wait_issued(k - 1);
+                                if (!wait_issued(k - 1)) { err = m.stager->error_msg(); return false; }
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
                             pt.mark(kPfGemmGU, cs);
@@ -7077,6 +7111,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                                 const uint8_t* hb = m.stager->wait(job_of[j]);
+                                if (hb == nullptr) { err = m.stager->error_msg(); return false; }
                                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                                 m.stager->issued_one(job_of[j], m.copy);
@@ -7571,7 +7606,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 release_to(e);
                                 if (k < kend && seq[k].e == e) {
                                     const int sl = (int) (k % (size_t) m.ring);
-                                    wait_issued(k);
+                                    if (!wait_issued(k)) { err = m.stager->error_msg(); return false; }
                                     if (!group_gather) {
                                         pt.mark(kPfWaitCopy, cs);
                                         wait_copied(k, (size_t) sl);
@@ -8863,6 +8898,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             } else {
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
+                if (hb == nullptr) { err = m.stager->error_msg(); return false; }
                 cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
                 m.stager->issued_one(job_of[u], m.copy);
             }

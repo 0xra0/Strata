@@ -1015,6 +1015,19 @@ public:
     bool hybrid_direct_prefill() const override { return hybrid_pf_; }
     bool copy_blob_hybrid(int64_t layer, int64_t expert, uint8_t* dst) override;
     bool scan_warm_bitmap(uint32_t* bits, int64_t n_layers, int64_t n_expert) const override;
+    /// Synthetic fault-injection & diagnostics for copy_blob_hybrid (no env vars added; 0 = disabled).
+    void set_direct_fault_for_test(int err_no) { test_direct_fault_errno_.store(err_no, std::memory_order_relaxed); }
+    uint64_t hybrid_fallback_count() const { return hybrid_fallback_blobs_.load(std::memory_order_relaxed); }
+    uint64_t hybrid_error_count() const { return hybrid_io_errors_.load(std::memory_order_relaxed); }
+    int hybrid_last_errno() const { return hybrid_last_errno_.load(std::memory_order_relaxed); }
+    void reset_hybrid_counters_for_test() {
+        hybrid_warm_blobs_.store(0, std::memory_order_relaxed);
+        hybrid_direct_blobs_.store(0, std::memory_order_relaxed);
+        hybrid_direct_bytes_.store(0, std::memory_order_relaxed);
+        hybrid_fallback_blobs_.store(0, std::memory_order_relaxed);
+        hybrid_io_errors_.store(0, std::memory_order_relaxed);
+        hybrid_last_errno_.store(0, std::memory_order_relaxed);
+    }
     /// CS-T: advances the assembled blobs' age (see staged_blob).
     void begin_layer(int64_t layer, const int32_t* ids, int64_t k) override;
     /// CS-T: the GGUF in place assembles the missed experts on `fetch_threads_` threads.
@@ -1351,6 +1364,8 @@ private:
 #endif
     bool hybrid_pf_ = false;
     std::atomic<uint64_t> hybrid_warm_blobs_{0}, hybrid_direct_blobs_{0}, hybrid_direct_bytes_{0};
+    std::atomic<uint64_t> hybrid_fallback_blobs_{0}, hybrid_io_errors_{0};
+    std::atomic<int> hybrid_last_errno_{0}, test_direct_fault_errno_{0};
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
