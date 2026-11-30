@@ -1766,9 +1766,31 @@ void df2_attention_variant(int v) { g_attn_variant = v; }
 // 110 SMs) for every matrix, within 0-2 us of the best on a 188-SM RTX PRO 6000.  gfx12 (R9700, gfx1201, p620, 8 columns, cold weights, two bench runs): the same shape with unroll 1
 // (26) is 25-45% faster on every matrix of 1000 rows and more (gate+up 56 -> 44.5 us, down 39 -> 23.4, qkv 26.8 -> 21.4, o 23.6 -> 14.9, fc 61.5 -> 35.2, kv 15.2 -> 10.0), and one
 // warp a row with unroll 1 (31) is 2x faster on the 256 and 640 row matrices (akp / mkp 12.1 -> 6.3 us, selector 11.1 -> 5.2); all bitwise the same results.
-static int df2_q4_auto(int rows) {
+static int df2_q4_auto(int rows, int n_in = 0) {
 #if defined(STRATA_USE_HIP)
+    static const bool rdna2_opt_in = [] {
+        const char* v = std::getenv("STRATA_DF2_RDNA2");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
     static strata::core::PerDeviceFlag<> rdna34_dev;   // per card (#4431): RDNA3 (gfx1100..gfx1151) + RDNA4 (gfx12) Wave32 tuning
+    static strata::core::PerDeviceFlag<> rdna2_dev;    // opt-in gfx1030 Wave32 per-shape Q4_0 tuning (dflash2_gemm_bench 50 q4)
+    if (rdna2_opt_in) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
+        const bool rdna2 = rdna2_dev.get(dev, [](int d) {
+            cudaDeviceProp p{};
+            return cudaGetDeviceProperties(&p, d) == cudaSuccess && p.warpSize == 32 && p.multiProcessorCount == 40 &&
+                   std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
+                   (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
+        });
+        if (rdna2) {
+            if (n_in == 2560 && (rows == 256 || rows == 640 || rows == 2048 || rows == 6144 || rows == 15360)) return 21;
+            if (rows == 2560 && n_in == 4096) return 31;
+            if (rows == 2560 && n_in == 7680) return 38;
+            if (rows == 2560 && n_in == 12800) return 30;
+            return 17;
+        }
+    }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) (void) cudaGetLastError();
     const bool rdna34 = rdna34_dev.get(dev, [](int d) {
@@ -1779,10 +1801,11 @@ static int df2_q4_auto(int rows) {
     if (rdna34) return rows <= 640 ? 31 : 26;
 #endif
     (void) rows;
+    (void) n_in;
     return 17;
 }
 #ifndef DF2_Q4_AUTO
-#define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
+#define DF2_Q4_AUTO(rows, n_in) df2_q4_auto(rows, n_in)
 #endif
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
@@ -1858,7 +1881,7 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
 #endif
     if (mats[0].q4) {   // the Q4_0 pack: 4 warps a block when the rows allow, else 2; the rows-a-warp variants (bitwise the same results) by matrix size
         static const int tune4 = [] { const char* e = std::getenv("STRATA_DF2_GEMM4"); return e ? std::atoi(e) : 0; }();   // 0: the table; 1: 8 rows a warp as before; 10 and up: that variant for every matrix (bench / A/B)
-        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows);
+        int v4 = g_gemm_variant != 0 ? g_gemm_variant : tune4 >= 10 ? tune4 : tune4 != 0 ? 1 : DF2_Q4_AUTO(rows, n_in);
 #define DF2_ROWS4_CASE(V, W, R, U) case V: gemm4_rows_kernel<W, R, U><<<(rows / 8) * (8 / R) / W, W * 32, 0, st>>>(segs, xqp, xd, n_in, ncols); break;
         switch (v4) {
             DF2_ROWS4_CASE(10, 4, 4, 2)

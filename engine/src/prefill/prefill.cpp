@@ -968,6 +968,15 @@ struct HandWorker {
     }
 };
 
+// P5 opt-in (STRATA_PF_P5_STAGE=1, default 0): async copy-stream issuer across m.ring in layer-major OWN-I8
+static bool pf_p5_stage_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_PF_P5_STAGE");
+        return e != nullptr && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
 // S23 (opt-in STRATA_HC_UPMIX=1): the hyper-connection read's up projection and gr_mix_r as one kernel (gr_upmix: gfx11,
 // and CUDA sm_80+ on chunks of 33+ tokens - there, with CUDA 13.3 on an RTX 5090, cuBLAS's up GEMM sums K in the fused
 // kernel's order and the read is the default pair's bits: gr_upmix_parity, STRATA_HC_UPMIX_CHECK);
@@ -1147,7 +1156,7 @@ struct Stager {
     std::atomic<uint64_t> head{0};
     std::atomic<int> issued{0}, active{0};
     std::atomic<bool> failed{false};
-    std::atomic<int> fail_layer{-1}, fail_expert{-1};
+    std::atomic<int> fail_layer{-1}, fail_expert{-1}, fail_cuda_err{0};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -1225,12 +1234,29 @@ struct Stager {
                         // ...and its own copy into the buffer is done: `issued` is a watermark, so a job nobody waits for
                         // (the layer-major prefetch reads experts the routing may skip) can be passed while its thread still
                         // writes the buffer this job is about to fill
-                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) std::this_thread::yield();
+                        while (!ready[(size_t) (i - kRing)].load(std::memory_order_acquire)) {
+                            if (failed.load(std::memory_order_acquire)) break;
+                            std::this_thread::yield();
+                        }
+                        if (failed.load(std::memory_order_acquire)) break;
                     }
                     // and done - for a generation's first kRing jobs that is the previous generation's last DMA from
                     // the buffer, which nothing else waits for when a chunk ends without a sync (no MTP) or the DMA
                     // was a ring entry the routing skipped (an event never recorded returns at once)
-                    cudaEventSynchronize(dma_done[i % kRing]);
+                    const cudaError_t se = cudaEventSynchronize(dma_done[i % kRing]);
+                    if (se != cudaSuccess) {
+                        if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                            fail_cuda_err.store((int) se, std::memory_order_relaxed);
+                            const Job& jb_err = jobs[(size_t) i];
+                            fail_layer.store(jb_err.l, std::memory_order_relaxed);
+                            fail_expert.store(jb_err.e, std::memory_order_relaxed);
+                            std::fprintf(stderr,
+                                         "prefill: FATAL dma_done event sync failure (%s) at layer %d expert %d (failing request closed)\n",
+                                         cudaGetErrorString(se), jb_err.l, jb_err.e);
+                        }
+                        head.store((uint64_t) seen << 32, std::memory_order_release);
+                        break;
+                    }
                 }
                 int32_t rl[kMaxBatch], re[kMaxBatch];
                 uint8_t* rd[kMaxBatch];
@@ -1292,6 +1318,7 @@ struct Stager {
         failed.store(false, std::memory_order_relaxed);
         fail_layer.store(-1, std::memory_order_relaxed);
         fail_expert.store(-1, std::memory_order_relaxed);
+        fail_cuda_err.store(0, std::memory_order_relaxed);
         ++gen;
         head.store((uint64_t) gen << 32 | (uint64_t) jobs.size() << 16, std::memory_order_release);
         cv.notify_all();
@@ -1320,17 +1347,44 @@ struct Stager {
         return buf[j % kRing];
     }
     std::string error_msg() const {
+        const int ce = fail_cuda_err.load(std::memory_order_relaxed);
+        if (ce != 0) {
+            return std::string("prefill: fatal host-buffer DMA fence error (") +
+                   cudaGetErrorString((cudaError_t) ce) + ") while staging layer " +
+                   std::to_string(fail_layer.load(std::memory_order_relaxed)) + " expert " +
+                   std::to_string(fail_expert.load(std::memory_order_relaxed));
+        }
         return "prefill: fatal storage read error while staging layer " +
                std::to_string(fail_layer.load(std::memory_order_relaxed)) + " expert " +
                std::to_string(fail_expert.load(std::memory_order_relaxed));
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
-    void issued_one(int j, cudaStream_t copy) {
-        cudaEventRecord(dma_done[j % kRing], copy);
+    /// Fails closed (`failed = true` + halts new claims before waking waiters) if recording `dma_done` fails.
+    bool issued_one(int j, cudaStream_t copy) {
+        const cudaError_t re = cudaEventRecord(dma_done[j % kRing], copy);
+        if (re != cudaSuccess) {
+            if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                fail_cuda_err.store((int) re, std::memory_order_relaxed);
+                if (j >= 0 && (size_t) j < jobs.size()) {
+                    fail_layer.store(jobs[(size_t) j].l, std::memory_order_relaxed);
+                    fail_expert.store(jobs[(size_t) j].e, std::memory_order_relaxed);
+                }
+                std::fprintf(stderr,
+                             "prefill: FATAL dma_done event record failure (%s) at job %d (failing request closed)\n",
+                             cudaGetErrorString(re), j);
+            }
+            head.store((uint64_t) gen << 32, std::memory_order_release);
+            issued.store(1 << 30, std::memory_order_release);
+#if defined(STRATA_ATOMIC_WAIT)
+            issued.notify_all();
+#endif
+            return false;
+        }
         issued.store(j + 1, std::memory_order_release);
 #if defined(STRATA_ATOMIC_WAIT)
         issued.notify_all();
 #endif
+        return true;
     }
     /// No job is running after this (the end of a layer, or an early return in the middle of one).
     void finish() {
@@ -1733,6 +1787,8 @@ struct Prefill::Impl {
     cudaEvent_t hand_ev[2][kHandPiecesMax] = {};
     cudaEvent_t p2p_ev = nullptr;         // layer split: async NVLink P2P hand-off completion event
     std::unique_ptr<HandWorker> hand_worker;   // STRATA_HANDOFF_PIPE: the next stage's chunks' thread (lazily)
+    std::unique_ptr<HandWorker> lm_issue_worker;   // STRATA_PF_P5_STAGE: async H2D stage issuer for layer-major OWN-I8
+    int lm_slot_cur = 0;                           // monotonic ring cursor across layer-major layers
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
@@ -1856,6 +1912,7 @@ void Prefill::reset() {
 
 void Prefill::release() {
     if (!impl_) return;
+    impl_->lm_issue_worker.reset();
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -2936,6 +2993,7 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.used_of[i] = i;
         }
     }
+    m.lm_slot_cur = 0;
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) strata::kernels::NG_HC_DIM, ok);
     take_stage(o, ss, s, m.stage, ok);
@@ -4776,8 +4834,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else {
                     const uint8_t* hb = m.stager->wait(en.job);
                     if (hb == nullptr) { a_failed.store(true, std::memory_order_release); return; }
-                    cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                    m.stager->issued_one(en.job, m.copy);
+                    if (cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                        a_failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    if (!m.stager->issued_one(en.job, m.copy)) {
+                        a_failed.store(true, std::memory_order_release);
+                        return;
+                    }
                 }
                 cudaEventRecord(m.copied[sl], m.copy);
                 m.stage_live[sl] = true;
@@ -4885,8 +4949,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 const uint8_t* hb = m.stager->wait(en.job);
                                 if (hb == nullptr) { a_failed.store(true, std::memory_order_release); return; }
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                                m.stager->issued_one(en.job, m.copy);
+                                if (cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                                    a_failed.store(true, std::memory_order_release);
+                                    return;
+                                }
+                                if (!m.stager->issued_one(en.job, m.copy)) {
+                                    a_failed.store(true, std::memory_order_release);
+                                    return;
+                                }
                             }
                             cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
@@ -4941,8 +5011,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         cover(idx);   // the stager may make the issuer wait
                         const uint8_t* hb = m.stager->wait(en.job);
                         if (hb == nullptr) { a_failed.store(true, std::memory_order_release); return; }
-                        cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
-                        m.stager->issued_one(en.job, m.copy);
+                        if (cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                            a_failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        if (!m.stager->issued_one(en.job, m.copy)) {
+                            a_failed.store(true, std::memory_order_release);
+                            return;
+                        }
                     }
                     if (!sparse_copied) cudaEventRecord(m.copied[sl], m.copy);
                     else if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) record(idx);
@@ -7112,9 +7188,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
                                 const uint8_t* hb = m.stager->wait(job_of[j]);
                                 if (hb == nullptr) { err = m.stager->error_msg(); return false; }
-                                if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-                                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-                                m.stager->issued_one(job_of[j], m.copy);
+                                if (m.stage_live[sl] && cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0) != cudaSuccess) {
+                                    err = std::string("prefill: cudaStreamWaitEvent failed: ") + cudaGetErrorString(cudaGetLastError());
+                                    return false;
+                                }
+                                if (cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                                    err = std::string("prefill: staged H2D failed: ") + cudaGetErrorString(cudaGetLastError());
+                                    return false;
+                                }
+                                if (!m.stager->issued_one(job_of[j], m.copy)) {
+                                    err = m.stager->error_msg();
+                                    return false;
+                                }
                             }
                             cudaEventRecord(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
@@ -8773,6 +8858,51 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
         } stager_done{m.stager.get()};
+        const bool lm_async_stage = pf_p5_stage_on() && i8_l && m.src != nullptr && m.ring >= 2 * MMQ_GROUP;
+        const size_t lm_init_credit = (size_t) std::min<int>(m.ring, 3 * MMQ_GROUP);
+        std::vector<size_t> lm_stream_u;
+        std::vector<int> lm_seq_of;
+        std::mutex lm_mu;
+        std::condition_variable lm_cv;
+        std::atomic<size_t> lm_allow{0}, lm_issued{0};
+        std::atomic<bool> lm_stop{false}, lm_failed{false};
+        std::string lm_iss_err;
+        double lm_iss_ms = 0.0;
+        int64_t lm_iss_streamed = 0, lm_iss_dma = 0;
+        std::future<bool> lm_iss_fut;
+        struct LmIssueJoin {
+            std::future<bool>* fut;
+            std::mutex* mu;
+            std::condition_variable* cv;
+            std::atomic<bool>* stop;
+            PrefillStats* st;
+            double* iss_ms;
+            int64_t *iss_streamed, *iss_dma, *out_lm_str;
+            uint64_t* out_lm_bytes;
+            uint64_t blob_b;
+            ~LmIssueJoin() {
+                if (stop) {
+                    if (mu) {
+                        std::lock_guard<std::mutex> lk(*mu);
+                        stop->store(true, std::memory_order_release);
+                    } else {
+                        stop->store(true, std::memory_order_release);
+                    }
+                    if (cv) cv->notify_all();
+                }
+                if (fut && fut->valid()) {
+                    try { (void) fut->get(); } catch (...) {}
+                    if (st) {
+                        st->ms_experts_host += *iss_ms;
+                        st->experts_streamed += *iss_streamed;
+                        st->experts_dma += *iss_dma;
+                    }
+                    if (out_lm_str) *out_lm_str += *iss_streamed;
+                    if (out_lm_bytes) *out_lm_bytes += (uint64_t) (*iss_streamed) * blob_b;
+                }
+            }
+        } lm_issue_join{&lm_iss_fut, &lm_mu, &lm_cv, &lm_stop, &stats_, &lm_iss_ms, &lm_iss_streamed, &lm_iss_dma,
+                        &lm_streamed, &lm_bytes, (uint64_t) lay.blob_bytes(l)};
         // the tables: rows sorted by expert (token order within one), then per group its bounds and per-token CSR
         int32_t* th = lb.tab_host;
         int32_t* row_tok = th;
@@ -8863,6 +8993,131 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         const int32_t* d_u_rows = d_u_off + rows + lm_entries_max(rows, G);
         const float* d_u_w = (const float*) (d_u_rows + rows);
         ms_host_tables += ms_since(th1);
+        // Launch async H2D staging AFTER host CSR routing tables are built and queued, preventing CPU/HIP-lock starvation.
+        if (lm_async_stage) {
+            lm_seq_of.assign(uniq.size(), -1);
+            lm_stream_u.reserve(uniq.size());
+            const int sbase = m.lm_slot_cur % m.ring;
+            for (size_t ui = 0; ui < uniq.size(); ++ui) {
+                if (!resident(uniq[ui])) {
+                    const int seq_i = (int) lm_stream_u.size();
+                    stage_of[ui] = (sbase + seq_i) % m.ring;
+                    lm_seq_of[ui] = seq_i;
+                    lm_stream_u.push_back(ui);
+                }
+            }
+            m.lm_slot_cur = (sbase + (int) lm_stream_u.size()) % m.ring;
+            lm_allow.store(lm_init_credit, std::memory_order_relaxed);
+            if (!lm_stream_u.empty()) {
+                if (!m.lm_issue_worker) m.lm_issue_worker = std::make_unique<HandWorker>();
+                const size_t blob_n = (size_t) lay.blob_bytes(l);
+                lm_iss_fut = m.lm_issue_worker->submit(std::packaged_task<bool()>([&, blob_n]() -> bool {
+                    bool worker_completed = false;
+                    struct WorkerFailGuard {
+                        bool* done;
+                        std::mutex* mu;
+                        std::condition_variable* cv;
+                        std::atomic<bool>* failed;
+                        ~WorkerFailGuard() noexcept {
+                            if (done && !*done) {
+                                try {
+                                    if (mu) {
+                                        std::lock_guard<std::mutex> lk(*mu);
+                                        if (failed) failed->store(true, std::memory_order_release);
+                                    } else if (failed) {
+                                        failed->store(true, std::memory_order_release);
+                                    }
+                                    if (cv) cv->notify_all();
+                                } catch (...) {
+                                    if (failed) failed->store(true, std::memory_order_release);
+                                }
+                            }
+                        }
+                    } worker_fail_guard{&worker_completed, &lm_mu, &lm_cv, &lm_failed};
+                    auto fail_iss = [&](std::string msg) -> bool {
+                        {
+                            std::lock_guard<std::mutex> lk(lm_mu);
+                            lm_iss_err = std::move(msg);
+                            lm_failed.store(true, std::memory_order_release);
+                            worker_completed = true;
+                        }
+                        lm_cv.notify_all();
+                        return false;
+                    };
+                    try {
+                        if (m.device >= 0 && cudaSetDevice(m.device) != cudaSuccess) {
+                            return fail_iss(std::string("prefill (layer-major): cudaSetDevice failed: ") +
+                                            cudaGetErrorString(cudaGetLastError()));
+                        }
+                        for (size_t s = 0; s < lm_stream_u.size(); ++s) {
+                            if (s >= lm_allow.load(std::memory_order_acquire)) {
+                                std::unique_lock<std::mutex> lk(lm_mu);
+                                lm_cv.wait(lk, [&] {
+                                    return lm_stop.load(std::memory_order_acquire) ||
+                                           s < lm_allow.load(std::memory_order_acquire);
+                                });
+                            }
+                            if (lm_stop.load(std::memory_order_acquire)) {
+                                worker_completed = true;
+                                return true;
+                            }
+                            const size_t ui = lm_stream_u[s];
+                            const int32_t e = uniq[ui];
+                            const int sl = stage_of[ui];
+                            const auto tq = Clock::now();
+                            const bool pinned = m.src->pinned(l, e);
+                            const uint8_t* b = pinned ? m.src->blob_stable(l, e) : nullptr;
+                            if (pinned && !b) {
+                                return fail_iss("prefill (layer-major): expert source has no blob");
+                            }
+                            if (m.stage_live[sl] && cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0) != cudaSuccess) {
+                                return fail_iss(std::string("prefill (layer-major): cudaStreamWaitEvent failed: ") +
+                                                cudaGetErrorString(cudaGetLastError()));
+                            }
+                            if (pinned) {
+                                if (cudaMemcpyAsync(m.stage_dev[sl], b, blob_n, cudaMemcpyHostToDevice, m.copy) != cudaSuccess) {
+                                    return fail_iss(std::string("prefill (layer-major): pinned H2D failed: ") +
+                                                    cudaGetErrorString(cudaGetLastError()));
+                                }
+                                ++lm_iss_dma;
+                            } else {
+                                m.stager->pass(job_of[ui]);
+                                const uint8_t* hb = m.stager->wait(job_of[ui]);
+                                if (hb == nullptr) {
+                                    return fail_iss(m.stager->error_msg());
+                                }
+                                const cudaError_t ce = cudaMemcpyAsync(m.stage_dev[sl], hb, blob_n, cudaMemcpyHostToDevice, m.copy);
+                                if (ce != cudaSuccess) {
+                                    return fail_iss(std::string("prefill (layer-major): staged H2D failed: ") +
+                                                    cudaGetErrorString(ce));
+                                }
+                                if (!m.stager->issued_one(job_of[ui], m.copy)) {
+                                    return fail_iss(m.stager->error_msg());
+                                }
+                            }
+                            if (cudaEventRecord(m.copied[sl], m.copy) != cudaSuccess) {
+                                return fail_iss(std::string("prefill (layer-major): cudaEventRecord failed: ") +
+                                                cudaGetErrorString(cudaGetLastError()));
+                            }
+                            m.stage_live[sl] = true;
+                            lm_iss_ms += ms_since(tq);
+                            ++lm_iss_streamed;
+                            {
+                                std::lock_guard<std::mutex> lk(lm_mu);
+                                lm_issued.store(s + 1, std::memory_order_release);
+                            }
+                            lm_cv.notify_all();
+                        }
+                        worker_completed = true;
+                        return true;
+                    } catch (const std::exception& ex) {
+                        return fail_iss(std::string("prefill (layer-major): async stage exception: ") + ex.what());
+                    } catch (...) {
+                        return fail_iss("prefill (layer-major): async stage unknown exception");
+                    }
+                }));
+            }
+        }
         // (the entries' last index per expert, for releasing a staged blob's ring slot)
         std::vector<size_t> last_ent, ent_u(ents.size());
         for (size_t j = 0; j < ents.size(); ++j) {
@@ -8878,7 +9133,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }();
         const bool group_lm = lm_group_env && !fz_l && !i8_l && !fp16_l && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax;
         const bool need_grp = fz_l || i8_l || group_lm;
-        const int stage_n = std::min(m.ring, need_grp ? STAGE_GRP : STAGE);
+        const int stage_n = lm_async_stage ? m.ring : std::min(m.ring, need_grp ? STAGE_GRP : STAGE);
         const size_t ahead = (fz_l || i8_l) ? (size_t) std::max(1, stage_n - MMQ_GROUP - 1) : (size_t) std::max(1, stage_n - 1);
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
@@ -8899,8 +9154,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
                 const uint8_t* hb = m.stager->wait(job_of[u]);
                 if (hb == nullptr) { err = m.stager->error_msg(); return false; }
-                cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-                m.stager->issued_one(job_of[u], m.copy);
+                const cudaError_t ce = cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
+                if (ce != cudaSuccess) {
+                    err = std::string("prefill (layer-major): staged H2D failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                if (!m.stager->issued_one(job_of[u], m.copy)) {
+                    err = m.stager->error_msg();
+                    return false;
+                }
             }
             cudaEventRecord(m.copied[sl], m.copy);
             m.stage_live[sl] = true;
@@ -8942,14 +9204,15 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         mmq::GatherGroup gg;
         int gg_slots[MMQ_GROUP];
-        int gg_nslots = 0, gg_wait = -1;
+        int gg_nslots = 0, gg_wait = -1, gg_wait_seq = -1;
+        size_t lm_released = 0;
         for (size_t j = 0; j < ents.size(); ++j) {
             const int32_t e = ents[j].e;
             const Grp& gp = grps[gi];
             if (j == 0 || ents[j - 1].e != e) {   // the next expert: staged ahead, waited for, its blob located
                 if (j > 0) ++u;
                 const size_t u1 = (group_lm || i8_l) ? ent_u[gp.j1 - 1] + 1 : uniq.size();
-                while (staged < uniq.size() &&
+                while (!lm_async_stage && staged < uniq.size() &&
                        ((fz_l || i8_l) ? (staged <= u + ahead)
                              : ((stream_ahead ? pending < max_pending : staged <= u + lookahead) &&
                                 (staged < u1 || job_of[staged] < 0)))) {
@@ -8974,13 +9237,40 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fz_blob[q] = blob_dev;
                 if (stage_of[u] >= 0) {
                     gg_wait = stage_of[u];
+                    if (lm_async_stage) gg_wait_seq = std::max(gg_wait_seq, lm_seq_of[u]);
                     if (j == last_ent[u]) fz_rel[fz_nrel++] = stage_of[u];
                 }
                 if (j + 1 < gp.j1) continue;
                 const int ngx = (int) (gp.j1 - gp.j0);
                 if (gg_wait >= 0) {
+                    if (lm_async_stage && gg_wait_seq >= 0) {
+                        if (lm_issued.load(std::memory_order_acquire) <= (size_t) gg_wait_seq) {
+                            std::unique_lock<std::mutex> lk(lm_mu);
+                            lm_cv.wait(lk, [&] {
+                                return lm_failed.load(std::memory_order_acquire) ||
+                                       lm_issued.load(std::memory_order_acquire) > (size_t) gg_wait_seq;
+                            });
+                        }
+                        if (lm_failed.load(std::memory_order_acquire)) {
+                            {
+                                std::lock_guard<std::mutex> lk(lm_mu);
+                                lm_stop.store(true, std::memory_order_release);
+                            }
+                            lm_cv.notify_all();
+                            if (lm_iss_fut.valid()) {
+                                try { (void) lm_iss_fut.get(); } catch (...) {}
+                            }
+                            err = lm_iss_err.empty() ? "prefill (layer-major): async expert stage failed" : lm_iss_err;
+                            return false;
+                        }
+                        gg_wait_seq = -1;
+                    }
                     pt.mark(kPfWaitCopy, cs);
-                    cudaStreamWaitEvent(cs, m.copied[gg_wait], 0);
+                    if (cudaStreamWaitEvent(cs, m.copied[gg_wait], 0) != cudaSuccess) {
+                        err = std::string("prefill (layer-major): consumer cudaStreamWaitEvent failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
                     gg_wait = -1;
                 }
                 pt.mark(kPfGemmGU, cs);
@@ -9007,9 +9297,22 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     m.ids_identity, d_row_tok + gp.r0, ngx, gp.nr, lb.xa, (void*) m.GU, m.Dm, cs);
                 if (fz_nrel > 0) {
                     const int rel = fz_rel[fz_nrel - 1];
-                    cudaEventRecord(m.used[rel], cs);
+                    if (cudaEventRecord(m.used[rel], cs) != cudaSuccess) {
+                        err = std::string("prefill (layer-major): consumer cudaEventRecord failed: ") +
+                              cudaGetErrorString(cudaGetLastError());
+                        return false;
+                    }
                     for (int i = 0; i < fz_nrel; ++i) m.used_of[fz_rel[i]] = rel;
-                    pending -= (size_t) fz_nrel;
+                    if (lm_async_stage) {
+                        lm_released += (size_t) fz_nrel;
+                        {
+                            std::lock_guard<std::mutex> lk(lm_mu);
+                            lm_allow.store(lm_init_credit + lm_released, std::memory_order_release);
+                        }
+                        lm_cv.notify_all();
+                    } else {
+                        pending -= (size_t) fz_nrel;
+                    }
                     fz_nrel = 0;
                 }
                 pt.mark(kPfCombine, cs);

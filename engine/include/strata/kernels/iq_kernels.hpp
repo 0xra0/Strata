@@ -132,6 +132,7 @@ struct NativeExpertI8Launch {
     int tile;
     size_t gu_bytes, down_bytes;
     int gu_err, down_err;
+    int gu_tile = 0, down_tile = 0;
     // Diagnostic queries only when native_expert_i8_last_launch() is called; the engine does not query these.
     NativeExpertI8Resources gu_resources{}, down_resources{};
 };

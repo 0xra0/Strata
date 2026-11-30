@@ -7081,7 +7081,8 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 size_t native_expert_i8_smem_limit() noexcept { return i8_smem_limit(); }
 
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept {
-    NativeExpertI8Launch result{g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
+    NativeExpertI8Launch result{g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err,
+                                g_i8_last.gu_tile, g_i8_last.down_tile};
 #if defined(__HIPCC__)
     // Bench-only introspection: no HIP resource query is performed by native_expert_i8 itself.
     const auto query = [&](const void* kernel, size_t dynamic_bytes) {
@@ -7259,8 +7260,46 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool single_requested = requested_tm == 10 || (single_env != nullptr && std::strcmp(single_env, "1") == 0);
     const size_t single_smem = L.gu_type == 18 ? I8BSmem<18, false, false, true>::bytes : I8BSmem<21, false, false, true>::bytes;
     if (single_requested && tm == 8 && rdna2_device && small_types && single_smem <= smem_limit) tm = 10;
+    // P5 opt-in (STRATA_I8_RDNA2_P5=1, default 0; diagnostic TM=11/12/13):
+    //   - TM=11 (128x64 double-buffer) / TM=12 (128x64 single-buffer): full 256-thread 128-row weight reuse + Wave32 broadcast for medium groups (avg in [32, 96)).
+    //   - TM=10 / TM=13 (128x128 single-buffer, with L1 grid read on T=22 so dynamic LDS <= 32 KiB -> 2 blocks/CU): covers all 48/48 layers ({16,17,18,21,22} x {20,42}).
+    const bool p5_types = (L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22) &&
+                          (L.d_type == 20 || L.d_type == 42);
+    const char* const p5_env = std::getenv("STRATA_I8_RDNA2_P5");
+    const bool p5_on = p5_env != nullptr && std::strcmp(p5_env, "1") == 0;
+    if (rdna2_device && p5_types && b_ok) {
+        const size_t med_db_smem = L.gu_type == 16 ? I8BSmem<16, false, false, false, true>::bytes :
+                                   L.gu_type == 17 ? I8BSmem<17, false, false, false, true>::bytes :
+                                   L.gu_type == 18 ? I8BSmem<18, false, false, false, true>::bytes :
+                                   L.gu_type == 21 ? I8BSmem<21, false, false, false, true>::bytes :
+                                                     I8BSmem<22, false, false, false, true>::bytes;
+        const size_t med_sb_smem = L.gu_type == 16 ? I8BSmem<16, false, false, true, true>::bytes :
+                                   L.gu_type == 17 ? I8BSmem<17, false, false, true, true>::bytes :
+                                   L.gu_type == 18 ? I8BSmem<18, false, false, true, true>::bytes :
+                                   L.gu_type == 21 ? I8BSmem<21, false, false, true, true>::bytes :
+                                                     I8BSmem<22, false, false, true, true, true>::bytes;
+        const size_t big_sb_smem = L.gu_type == 16 ? I8BSmem<16, false, false, true>::bytes :
+                                   L.gu_type == 17 ? I8BSmem<17, false, false, true>::bytes :
+                                   L.gu_type == 18 ? I8BSmem<18, false, false, true>::bytes :
+                                   L.gu_type == 21 ? I8BSmem<21, false, false, true>::bytes :
+                                                     I8BSmem<22, false, false, true, false, true>::bytes;
+        if (requested_tm == 11 && med_db_smem <= smem_limit) {
+            tm = 11;
+        } else if (requested_tm == 12 && med_sb_smem <= smem_limit) {
+            tm = 12;
+        } else if (requested_tm == 13 && big_sb_smem <= smem_limit) {
+            tm = 13;
+        } else if (p5_on && !tm_set) {
+            const int med_floor = (L.gu_type == 17 || L.gu_type == 22) ? 32 : 40;
+            if (avg >= 96 && big_sb_smem <= smem_limit) {
+                tm = (L.gu_type == 22) ? 13 : 10;
+            } else if (avg >= med_floor && avg < 96 && med_sb_smem <= smem_limit) {
+                tm = 12;
+            }
+        }
+    }
 #endif
-    const int bm = tm == 8 || tm == 10 ? 128 : tm == 5 || tm == 9 ? 64 : 16 * tm;
+    const int bm = (tm == 8 || tm == 10 || tm == 13) ? 128 : (tm == 5 || tm == 9 || tm == 11 || tm == 12) ? 64 : 16 * tm;
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0

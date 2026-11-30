@@ -35,7 +35,7 @@
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "s26_tsum.cuh"
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
 #include "q8_1_il.cuh"
 #endif
 #include "strata/kernels/pdl.hpp"
@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -685,10 +686,23 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
     }
     return d * sumf;
 }
-#if !defined(__HIPCC__)   // CUDA only: the native_mmvq_il_pf_kernel family below (itself CUDA only) is the only user
+#if !defined(STRATA_HIP_GFX906)
 
 // P1: loads the compiler may not sink into a later branch (it moved the Q6_K scale and d loads of the hoisted group
 // into the dot sections, where each one is a dependent L1 round trip); the same ld.global.nc the __restrict__ loads use
+#if defined(__HIPCC__)
+__device__ __forceinline__ int ldg_nc_u16(const void* p) { return int(__ldg(static_cast<const uint16_t*>(p))); }
+__device__ __forceinline__ int ldg_nc_s8(const void* p) { return int(__ldg(static_cast<const int8_t*>(p))); }
+__device__ __forceinline__ int ldg_nc_u8(const void* p) { return int(__ldg(static_cast<const uint8_t*>(p))); }
+__device__ __forceinline__ int ldg_nc_s32(const void* p) { return __ldg(static_cast<const int*>(p)); }
+__device__ __forceinline__ int ldg_nc_b2(const void* p, int i32) {   // load_int_b2 pinned: two u16, little-endian
+    const auto* x = static_cast<const uint16_t*>(p) + 2 * i32;
+    return ldg_nc_u16(x) | (ldg_nc_u16(x + 1) << 16);
+}
+__device__ __forceinline__ const void* madw(const void* base, int k, int stride) {
+    return static_cast<const uint8_t*>(base) + std::ptrdiff_t(k) * std::ptrdiff_t(stride);
+}
+#else
 __device__ __forceinline__ int ldg_nc_u16(const void* p) { unsigned v; asm volatile("ld.global.nc.u16 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
 __device__ __forceinline__ int ldg_nc_s8(const void* p) { int v; asm volatile("ld.global.nc.s8 %0, [%1];" : "=r"(v) : "l"(p)); return v; }
 __device__ __forceinline__ int ldg_nc_u8(const void* p) { unsigned v; asm volatile("ld.global.nc.u8 %0, [%1];" : "=r"(v) : "l"(p)); return int(v); }
@@ -704,6 +718,7 @@ __device__ __forceinline__ const void* madw(const void* base, int k, int stride)
     asm("mad.wide.u32 %0, %1, %2, %3;" : "=l"(r) : "r"(k), "r"(stride), "l"(base));
     return r;
 }
+#endif
 // P2: (float) p for |p| < 2^22 as an add on the FMA pipe instead of the quarter-rate I2F: p + 1.5 * 2^23
 // as float bits is exactly 1.5 * 2^23 + p (unit ulp), and the subtraction is exact (Sterbenz), so the value is the
 // conversion's, +0 included
@@ -1780,7 +1795,7 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
     }
 }
 
-#if !defined(__HIPCC__)   // CUDA only: the HIP paths keep native_mmvq's kernels
+#if !defined(STRATA_HIP_GFX906)
 // ============================ ncols = 2..4 from interleaved activations (fork F4, Eddoursul) ============================
 //
 // `native_quantize_q8_1_il` also writes the columns interleaved (native_mmvq.hpp), so one load reads the same int of
@@ -3857,7 +3872,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) {
     validate_shape(n_in, ncols);
     return std::size_t(n_in / Q8K) * std::size_t(native_q8_1_il_cp(ncols)) * (16 * sizeof(int) + sizeof(float));
@@ -4044,12 +4059,31 @@ constexpr IlRows58 kIlRows58_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two run
     {14, {{0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // Q6_K
     {11, {{0, 1, 2, 1, 1}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}, {1, 2, 1, 1, 1}}},   // Q3_K
 };
+// RDNA2 (gfx1030, Radeon RX 6900 XT 16 GB, Wave32): 2-run consensus from mmvq_il_parity --bench --emit-table
+// against the V3 baseline (STRATA_MMVQ_RDNA2_ROWS=1), keeping only cells where both runs beat V3 by >= 3%
+// (cls 0 small IQ4_XS T=5..6 excluded so interleave launch overhead never exceeds the projection savings).
+// Bitwise equal to native_mmvq across all 35 shapes, T=1..8, rows 1/2/4. Opt-in via STRATA_MMVQ_RDNA2_IL=1.
+constexpr IlRows kIlRows_1030[] = {
+    {23, {{0, 0, 0, 0, 0}, {0, 2, 2, 2, 2}, {0, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{1, 0, 1, 1, 1}, {1, 1, 2, 2, 2}, {1, 0, 1, 1, 1}}},   // Q4_K
+    {13, {{0, 0, 4, 4, 4}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}}},   // Q5_K
+    {14, {{0, 0, 1, 1, 1}, {1, 0, 1, 1, 1}, {1, 0, 1, 1, 1}}},   // Q6_K
+    {11, {{0, 0, 2, 2, 2}, {1, 0, 1, 1, 1}, {1, 0, 2, 2, 2}}},   // Q3_K
+};
+constexpr IlRows58 kIlRows58_1030[] = {
+    {23, {{0, 0, 2, 2, 2}, {0, 0, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 1, 1, 1}}},   // IQ4_XS
+    {12, {{1, 0, 2, 2, 2}, {1, 0, 1, 1, 1}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{1, 0, 1, 1, 2}, {1, 1, 1, 1, 1}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 1, 1, 1}, {0, 2, 2, 2, 2}}},   // Q6_K
+    {11, {{2, 2, 2, 2, 2}, {1, 0, 1, 1, 1}, {1, 0, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q3_K
+};
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
 constexpr Il58Arch kIl58Arch[] = {
     {70, kIlRows58_70, sizeof(kIlRows58_70) / sizeof(IlRows58)},
     {80, kIlRows58_80, sizeof(kIlRows58_80) / sizeof(IlRows58)},
     {120, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},
     {1201, kIlRows58_120, sizeof(kIlRows58_120) / sizeof(IlRows58)},   // a 12.0 card with 80+ SMs (il_cc)
+    {1030, kIlRows58_1030, sizeof(kIlRows58_1030) / sizeof(IlRows58)},
 };
 // One column: rows a warp by n_out class, 0 = native_mmvq's single-column kernels (STRATA_MMVQ_IL_T1=0 turns this off).
 struct Il1Rows { int type; uint8_t r[5]; };
@@ -4078,6 +4112,13 @@ constexpr Il1Rows kIl1Rows_70[] = {   // V100-SXM2-16GB (200W/1020MHz, two runs 
     {13, {0, 0, 4, 4, 4}},   // Q5_K
     {11, {0, 2, 2, 2, 2}},   // Q3_K
 };
+constexpr Il1Rows kIl1Rows_1030[] = {
+    {23, {1, 1, 0, 0, 0}},   // IQ4_XS
+    {12, {0, 1, 1, 2, 2}},   // Q4_K
+    {13, {0, 1, 0, 2, 0}},   // Q5_K
+    {14, {0, 1, 0, 1, 0}},   // Q6_K
+    {11, {0, 1, 1, 1, 1}},   // Q3_K
+};
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
     {70, kIl1Rows_70, sizeof(kIl1Rows_70) / sizeof(Il1Rows)},
@@ -4085,6 +4126,7 @@ constexpr Il1Arch kIl1Arch[] = {
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
     {89, kIl1Rows_89, sizeof(kIl1Rows_89) / sizeof(Il1Rows)},   // Ada: the RTX 4070 and 4080 agree
+    {1030, kIl1Rows_1030, sizeof(kIl1Rows_1030) / sizeof(Il1Rows)},
 };
 bool il_env_on(const char* name) {
     const char* v = std::getenv(name);
@@ -4112,6 +4154,7 @@ constexpr IlArch kIlArch[] = {
     // 147-verify: RTX PRO 5000 Blackwell (110 SMs).  Only 12.0 cards with 80+ SMs (il_cc's 1201) take it: the shared table
     // was measured on an RTX 5070 (48 SMs) and stays that card's
     {1201, kIlRows_120, sizeof(kIlRows_120) / sizeof(IlRows)},
+    {1030, kIlRows_1030, sizeof(kIlRows_1030) / sizeof(IlRows)},
 };
 // STRATA_MMVQ_IL_ROWS="type:ncols:r0,r1,r2,r3,r4;..." overrides single rows of the table for every card (type = ggml
 // type 23/12/13/14, ncols 2-4, r* = rows a warp 0/1/2/4 for the five n_out classes).  Parsed once.
@@ -4182,6 +4225,21 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
 }
 namespace {
 int il_cc() {
+#if defined(__HIPCC__)
+    static std::atomic<int> cc[16] = {};   // by device ordinal, 0 unknown, 1030 supported, -1 unsupported
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { (void) cudaGetLastError(); return 0; }
+    int cur = cc[dev].load(std::memory_order_relaxed);
+    if (cur == 0) {
+        cudaDeviceProp p{};
+        cur = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 && p.multiProcessorCount == 40 &&
+               std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
+               (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':')) ? 1030 : -1;
+        (void) cudaGetLastError();
+        cc[dev].store(cur, std::memory_order_relaxed);
+    }
+    return cur > 0 ? cur : 0;
+#else
     static int cc[16] = {};   // by device ordinal, 0 unknown
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
@@ -4199,7 +4257,8 @@ int il_cc() {
         if (cc[dev] == 80 && !strata::sm80_default_on(std::getenv("STRATA_MMVQ_IL_SM80"), strata::qwen_defaults_026())) cc[dev] = 81;   // =0 or STRATA_DEFAULTS=026
         cudaGetLastError();
     }
-    return cc[dev];
+    return cc[dev] > 0 ? cc[dev] : 0;
+#endif
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
 int il_pf_table(int type, int ncols, int n_out) {
@@ -4225,6 +4284,7 @@ void native_mmvq_il_tune(int rows) { g_tune_rows = rows; }
 void native_mmvq_il_pf(int pf) { g_il_pf = pf; }
 
 namespace {
+#if !defined(__HIPCC__)
 // sm_80 and newer (measured on sm_86 and sm_120), Volta (sm_70) and Pascal (sm_60, sm_61), each with its own table
 // above; Turing keeps native_mmvq's kernels unless STRATA_SM75_PERF=1 (kIlRows_75)
 // Volta (PR 1401): opt-in with STRATA_SM70_TABLE=1 until the author confirms on a V100 with the final code
@@ -4237,7 +4297,20 @@ bool sm60_table_on() { const char* v = std::getenv("STRATA_SM60_TABLE"); return 
 // Pascal (sm_61: Tesla P40 / P4, GTX 10 series; native dp4a): the same interleaved kernels (bitwise equal to
 // native_mmvq's, mmvq_il_parity), its own table kIlRows_61.  STRATA_SM61_TABLE=0 keeps native_mmvq's kernels.
 bool sm61_table_on() { const char* v = std::getenv("STRATA_SM61_TABLE"); return v == nullptr || std::atoi(v) != 0; }
+#endif
+bool rdna2_il_opt_in() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_RDNA2_IL");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 bool il_arch_ok() {
+#if defined(__HIPCC__)
+    // Evaluate opt-in / test override BEFORE querying any HIP device state so default-OFF never touches hipGetLastError().
+    if (!rdna2_il_opt_in() && g_tune_rows == 0 && g_il_pf < 0) return false;
+    return il_cc() == 1030;
+#else
     static int ok[16] = {};   // 0 unknown, 1 yes, -1 no, by device ordinal
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
@@ -4250,11 +4323,19 @@ bool il_arch_ok() {
                     (major == 6 && minor == 0 && sm60_table_on()) || (major == 6 && minor == 1 && sm61_table_on()))) ? 1 : -1;
     }
     return ok[dev] > 0;
+#endif
 }
 }  // namespace
 
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
+#if defined(__HIPCC__)
+    // When STRATA_RDNA2_HEAD=1 (or STRATA_RDNA_Q6K=1) is active, vocab/head matrices (n_out >= 32768) already dispatch
+    // to rdna_kq_mmvq / rdna_q6k_mmvq (permlanex16 DPP reduction, faster on 65536 draft head and T=7 248320 LM head).
+    // Yielding to it preserves 100% operator bit-exactness with V3's STRATA_RDNA2_HEAD=1 baseline while keeping
+    // native_mmvq_il active when STRATA_RDNA2_HEAD=0 or inside mmvq_il_parity (g_tune_rows != 0 || g_il_pf >= 0).
+    if (g_tune_rows == 0 && g_il_pf < 0 && n_out >= 32768 && rdna_q6k_enabled()) return false;
+#endif
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
     if (g_tune_rows == 0 && n_out >= 1024 && ncols >= dense_i8_tc_min_t() &&

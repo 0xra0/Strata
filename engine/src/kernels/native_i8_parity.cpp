@@ -136,7 +136,7 @@ struct Setup {
         xq8 = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
         k::native_expert_i8_quantize(dx, T, H, xq8, s);
         ck(cudaStreamSynchronize(s), "quantize");
-        cudaFree(dx);
+        (void) cudaFree(dx);
         scr_bytes = k::native_expert_scratch_bytes(cap, FF);
         scr = dalloc<uint8_t>(scr_bytes);
         out_floats = (size_t) cap * H;
@@ -148,8 +148,8 @@ struct Setup {
         tok = dalloc<int32_t>(cap);
     }
     ~Setup() {
-        cudaFree(blobs); cudaFree(xq); cudaFree(xq8); cudaFree(scr); cudaFree(out);
-        cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
+        (void) cudaFree(blobs); (void) cudaFree(xq); (void) cudaFree(xq8); (void) cudaFree(scr); (void) cudaFree(out);
+        (void) cudaFree(ptr); (void) cudaFree(start); (void) cudaFree(n); (void) cudaFree(dst); (void) cudaFree(tok);
     }
     // groups of these sizes from entry `base` on, each its own blob; every other entry row of `out` is a destination nobody uses
     int plan_sizes(const std::vector<int>& sizes, int base, std::mt19937& rng) {
@@ -416,6 +416,82 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                     }
                     set_env("STRATA_I8_TM", std::to_string(tm).c_str());
                     set_env("STRATA_I8_RDNA2", "0");
+                }
+                const bool p5_type = (gu == 16 || gu == 17 || gu == 18 || gu == 21 || gu == 22) && (dt == 20 || dt == 42);
+                if (tm == 8 && p5_type && tl.second == 0) {
+                    bool rdna2_card = false;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+                    cudaDeviceProp prop{};
+                    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+                        rdna2_card = std::strncmp(prop.gcnArchName, "gfx1030", 7) == 0 ||
+                                     std::strncmp(prop.gcnArchName, "gfx1031", 7) == 0 ||
+                                     std::strncmp(prop.gcnArchName, "gfx1032", 7) == 0;
+                    }
+#endif
+                    const bool b_ok = (H % 128 == 0) && (FF % 64 == 0);
+                    for (const int candidate_tm : {10, 11, 12, 13}) {
+                        set_env("STRATA_I8_TM", std::to_string(candidate_tm).c_str());
+                        for (const int unpack : {0, 1}) {
+                            set_env("STRATA_I8_RDNA2", unpack ? "1" : "0");
+                            const auto candidate = S.result(true, 0x7F, s);
+                            const auto last_c = k::native_expert_i8_last_launch();
+                            if (!same_bits(a, candidate)) {
+                                std::printf("  tm %d vs %d base %d unpack %d: P5 diagnostic tile changed the bits  FAIL\n",
+                                            tm, candidate_tm, base, unpack);
+                                fail = true;
+                            }
+                            if (rdna2_card && b_ok && (candidate_tm == 11 || candidate_tm == 12 || candidate_tm == 13)) {
+                                const int exp_gu_c = (candidate_tm == 13 && gu != 22) ? 10 : candidate_tm;
+                                const int exp_dn_c = (candidate_tm == 13) ? 10 : candidate_tm;
+                                if (last_c.gu_tile != exp_gu_c || last_c.down_tile != exp_dn_c) {
+                                    std::printf("  P5 diagnostic TM=%d mismatch (%s/%s unpack=%d): got %d/%d expected %d/%d  FAIL\n",
+                                                candidate_tm, name_of(gu), name_of(dt), unpack,
+                                                last_c.gu_tile, last_c.down_tile, exp_gu_c, exp_dn_c);
+                                    fail = true;
+                                }
+                            }
+                        }
+                    }
+                    set_env("STRATA_I8_RDNA2", "0");
+                    if (base == 0 && sizes.size() == 5 && sizes[0] == 64) {
+                        for (const int grp_cnt : {10, 7, 4, 2}) {   // S.cap=320 -> avg = 32, 45, 80, 160; plan exact grp_cnt groups summing to S.cap
+                            std::vector<int> grp_sizes((size_t) grp_cnt, S.cap / grp_cnt);
+                            for (int rem = 0; rem < S.cap % grp_cnt; ++rem) ++grp_sizes[(size_t) rem];
+                            S.plan_sizes(grp_sizes, 0, rng);
+                            set_env("STRATA_I8_TM", "0");
+                            set_env("STRATA_I8_RDNA2", "0");
+                            set_env("STRATA_I8_RDNA2_P5", "0");
+                            const auto ref_auto = S.result(true, 0x00, s, grp_cnt);
+                            for (const int unpack : {0, 1}) {
+                                set_env("STRATA_I8_RDNA2", unpack ? "1" : "0");
+                                set_env("STRATA_I8_RDNA2_P5", "1");
+                                const auto p5_auto = S.result(true, 0x7F, s, grp_cnt);
+                                const auto last = k::native_expert_i8_last_launch();
+                                if (!same_bits(ref_auto, p5_auto)) {
+                                    std::printf("  tm %d grp_cnt %d unpack %d: STRATA_I8_RDNA2_P5=1 changed the bits  FAIL\n",
+                                                tm, grp_cnt, unpack);
+                                    fail = true;
+                                }
+                                if (rdna2_card && b_ok) {
+                                    const int avg = S.cap / grp_cnt;
+                                    const int exp_gu = avg >= 96 ? (gu == 22 ? 13 : 10)
+                                                                 : (avg >= ((gu == 17 || gu == 22) ? 32 : 40) ? 12 : 2);
+                                    const int exp_dn = avg >= 96 ? 10 : exp_gu;
+                                    if (last.gu_tile != exp_gu || last.down_tile != exp_dn) {
+                                        std::printf("  P5 auto dispatch mismatch (%s/%s avg=%d unpack=%d): got %d/%d expected %d/%d  FAIL\n",
+                                                    name_of(gu), name_of(dt), avg, unpack,
+                                                    last.gu_tile, last.down_tile, exp_gu, exp_dn);
+                                        fail = true;
+                                    }
+                                }
+                            }
+                        }
+                        // Restore `S` to the outer loop's `sizes`/`base` plan for the subsequent active-row RMS check below!
+                        S.plan_sizes(sizes, base, rng);
+                    }
+                    set_env("STRATA_I8_RDNA2", "0");
+                    set_env("STRATA_I8_RDNA2_P5", "0");
+                    set_env("STRATA_I8_TM", std::to_string(tm).c_str());
                 }
                 if (tm <= 4) {   // tile codes 2-4 also run as 8-entry slices (STRATA_I8_N8=1): the same terms in the same order, so the same bits
                     set_env("STRATA_I8_N8", "1");
@@ -708,6 +784,101 @@ void probe_rdna2_resources(cudaStream_t s) {
     set_env("STRATA_I8_RDNA2", "0");
 }
 
+void bench_rdna2_p5(cudaStream_t s, int groups = 16) {
+    const I8TileEnvRestore restore_tm;
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_N8", "-1");
+    set_env("STRATA_I8_RDNA2", "0");
+    std::mt19937 rng(20261130);
+    constexpr int warm = 6, iters = 30, rounds = 2;
+    const std::vector<int> row_counts = groups == 128 ? std::vector<int>{64, 80, 320} : std::vector<int>{32, 48, 64, 80, 128, 320};
+    const std::vector<std::pair<int, int>> pairs{
+        {16, 42}, {16, 20}, {17, 42}, {17, 20}, {18, 42}, {18, 20}, {21, 42}, {21, 20}, {22, 42}, {22, 20}
+    };
+    std::printf("RDNA2 OWN-I8 P5 full-format bench: %d groups, %d x ABBA, %d calls/arm; byte-exact required\n",
+                groups, rounds, iters);
+    for (const auto& types : pairs) {
+        for (const int rows : row_counts) {
+            Setup S(types.first, types.second, 2560, 640, std::max(1, groups * rows / 8), 8, groups, rng, s);
+            S.plan_sizes(std::vector<int>(groups, rows), 0, rng);
+            // Baseline P4 auto (STRATA_I8_RDNA2_SINGLE=1, STRATA_I8_RDNA2_P5=0)
+            set_env("STRATA_I8_TM", "0");
+            set_env("STRATA_I8_RDNA2_SINGLE", "1");
+            set_env("STRATA_I8_RDNA2_P5", "0");
+            const auto ref = S.result(true, 0, s, groups);
+            const auto r_ref = k::native_expert_i8_last_launch();
+
+            // Check TM=11 (128x64 double), TM=12 (128x64 single), and P5 auto
+            const std::vector<int> cands = rows < 96 ? std::vector<int>{11, 12, 0} : std::vector<int>{0};
+            for (const int cand_tm : cands) {
+                if (cand_tm > 0) {
+                    set_env("STRATA_I8_RDNA2_P5", "0");
+                    set_env("STRATA_I8_TM", std::to_string(cand_tm).c_str());
+                } else {
+                    set_env("STRATA_I8_TM", "0");
+                    set_env("STRATA_I8_RDNA2_P5", "1");
+                }
+                const auto y = S.result(true, 0x7F, s, groups);
+                const auto r_cand = k::native_expert_i8_last_launch();
+                ++g_run;
+                if (!same_bits(ref, y)) {
+                    std::printf("%-8s/%-7s rows=%3d cand=%d (tile %d): byte parity FAIL\n",
+                                name_of(types.first), name_of(types.second), rows, cand_tm, r_cand.tile);
+                    ++g_fail;
+                    continue;
+                }
+                auto call = [&] {
+                    k::native_expert_i8(S.L, S.ptr, S.start, S.n, S.dst, S.tok, groups, S.cap, S.xq8, S.scr, S.out, s);
+                };
+                cudaEvent_t begin, end;
+                ck(cudaEventCreate(&begin), "p5 event begin");
+                ck(cudaEventCreate(&end), "p5 event end");
+                double total[2] = {};
+                int count[2] = {};
+                for (int round = 0; round < rounds; ++round) {
+                    for (const int mode : {0, 1, 1, 0}) {
+                        if (mode == 0) {
+                            set_env("STRATA_I8_TM", "0");
+                            set_env("STRATA_I8_RDNA2_SINGLE", "1");
+                            set_env("STRATA_I8_RDNA2_P5", "0");
+                        } else if (cand_tm > 0) {
+                            set_env("STRATA_I8_RDNA2_P5", "0");
+                            set_env("STRATA_I8_TM", std::to_string(cand_tm).c_str());
+                        } else {
+                            set_env("STRATA_I8_TM", "0");
+                            set_env("STRATA_I8_RDNA2_SINGLE", "1");
+                            set_env("STRATA_I8_RDNA2_P5", "1");
+                        }
+                        for (int i = 0; i < warm; ++i) call();
+                        ck(cudaEventRecord(begin, s), "p5 event start");
+                        for (int i = 0; i < iters; ++i) call();
+                        ck(cudaEventRecord(end, s), "p5 event end");
+                        ck(cudaEventSynchronize(end), "p5 event wait");
+                        float ms = 0;
+                        ck(cudaEventElapsedTime(&ms, begin, end), "p5 event elapsed");
+                        total[mode] += (double) ms / iters;
+                        ++count[mode];
+                    }
+                }
+                const double base_ms = total[0] / count[0], cand_ms = total[1] / count[1];
+                std::printf("%-8s/%-7s rows=%3d grp=%3d mode=%s tile=%d/%d->%d/%d: p4=%.4f ms cand=%.4f ms speedup=%.4fx (GU regs=%d/%d blks=%d/%d LDS=%zu/%zu) exact=PASS\n",
+                            name_of(types.first), name_of(types.second), rows, groups,
+                            cand_tm == 11 ? "TM11(db)" : cand_tm == 12 ? "TM12(sb)" : "P5_AUTO ",
+                            r_ref.gu_tile, r_ref.down_tile, r_cand.gu_tile, r_cand.down_tile, base_ms, cand_ms, base_ms / cand_ms,
+                            r_ref.gu_resources.num_regs, r_cand.gu_resources.num_regs,
+                            r_ref.gu_resources.active_blocks, r_cand.gu_resources.active_blocks,
+                            r_ref.gu_bytes, r_cand.gu_bytes);
+                ck(cudaEventDestroy(begin), "p5 event destroy");
+                ck(cudaEventDestroy(end), "p5 event destroy");
+                std::fflush(stdout);
+            }
+        }
+    }
+    set_env("STRATA_I8_RDNA2_P5", "0");
+    set_env("STRATA_I8_RDNA2_SINGLE", "0");
+    set_env("STRATA_I8_TM", "0");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -717,9 +888,10 @@ int main(int argc, char** argv) {
     const bool tile_bench = argc == 2 && std::strcmp(argv[1], "--rdna2-tile-bench") == 0;
     const bool resources = argc == 2 && std::strcmp(argv[1], "--rdna2-resources") == 0;
     const bool single_bench = argc >= 2 && std::strcmp(argv[1], "--rdna2-single-bench") == 0;
-    const bool large_groups = single_bench && argc == 3 && std::strcmp(argv[2], "--groups=128") == 0;
-    if (argc > 1 && ((!bench && !tile_bench && !resources && !single_bench) || (argc > 2 && !large_groups))) {
-        std::fprintf(stderr, "usage: native_i8_parity [--rdna2-bench|--rdna2-tile-bench|--rdna2-resources|--rdna2-single-bench [--groups=128]]\n"); return 2;
+    const bool p5_bench = argc >= 2 && std::strcmp(argv[1], "--p5-bench") == 0;
+    const bool large_groups = (single_bench || p5_bench) && argc == 3 && std::strcmp(argv[2], "--groups=128") == 0;
+    if (argc > 1 && ((!bench && !tile_bench && !resources && !single_bench && !p5_bench) || (argc > 2 && !large_groups))) {
+        std::fprintf(stderr, "usage: native_i8_parity [--rdna2-bench|--rdna2-tile-bench|--rdna2-resources|--rdna2-single-bench|--p5-bench [--groups=128]]\n"); return 2;
     }
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no GPU device: skipped\n"); return 77; }
@@ -746,8 +918,9 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
-    if (bench || tile_bench || resources || single_bench) {
+    if (bench || tile_bench || resources || single_bench || p5_bench) {
         if (resources) probe_rdna2_resources(s);
+        else if (p5_bench) bench_rdna2_p5(s, large_groups ? 128 : 16);
         else if (tile_bench || single_bench) bench_rdna2_tile(s, single_bench, large_groups ? 128 : 16);
         else bench_rdna2(s);
         ck(cudaStreamDestroy(s), "stream destroy");

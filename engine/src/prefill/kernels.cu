@@ -2496,6 +2496,28 @@ __global__ void moe_scatter_add_kernel(const float* __restrict__ Dm, const int32
     acc[(int64_t) u_tok[u] * N + d] += s;
 }
 
+// P5 opt-in (STRATA_PF_P5_STAGE=1, default 0): float4 (dwordx4) scatter-add over N (divisible by 4, 16B aligned).
+// Preserves exact per-element fmaf accumulation order j = u_off[u] .. u_off[u + 1] - 1 (bit-identical to scalar).
+__global__ void moe_scatter_add4_kernel(const float4* __restrict__ Dm4, const int32_t* __restrict__ u_tok,
+                                        const int32_t* __restrict__ u_off, const int32_t* __restrict__ u_rows,
+                                        const float* __restrict__ u_w, float4* __restrict__ acc4) {
+    const int64_t u = blockIdx.x;
+    const int64_t d4 = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
+    if (d4 >= (N / 4)) return;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int32_t j = u_off[u]; j < u_off[u + 1]; ++j) {
+        const float w = u_w[j];
+        const float4 v = Dm4[(int64_t) u_rows[j] * (N / 4) + d4];
+        s.x = fmaf(w, v.x, s.x);
+        s.y = fmaf(w, v.y, s.y);
+        s.z = fmaf(w, v.z, s.z);
+        s.w = fmaf(w, v.w, s.w);
+    }
+    float4 a = acc4[(int64_t) u_tok[u] * (N / 4) + d4];
+    a.x += s.x; a.y += s.y; a.z += s.z; a.w += s.w;
+    acc4[(int64_t) u_tok[u] * (N / 4) + d4] = a;
+}
+
 // ---------------------------------------------------------------- QSA helpers
 __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__ w, int64_t cols, int64_t ld, float eps) {
     __shared__ float sh[32];
@@ -3542,9 +3564,23 @@ void moe_shared_init(const float* shared, const float* sg, float* acc, int64_t T
     moe_shared_init_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(shared, sg, acc, T);
     check("moe_shared_init");
 }
+static bool pf_p5_scatter4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_P5_STAGE");
+        return v != nullptr && v[0] == '1' && v[1] == '\0';
+    }();
+    return on;
+}
 void moe_scatter_add(const float* Dm, const int32_t* u_tok, const int32_t* u_off, const int32_t* u_rows,
                      const float* u_w, int64_t n_u, float* acc, void* stream) {
     if (n_u <= 0) return;
+    if ((N % 4) == 0 && (((uintptr_t) Dm | (uintptr_t) acc) & 15u) == 0 && pf_p5_scatter4_on()) {
+        const dim3 grid4((unsigned) n_u, (unsigned) (((N / 4) + 255) / 256));
+        moe_scatter_add4_kernel<<<grid4, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const float4*>(Dm), u_tok, u_off, u_rows, u_w, reinterpret_cast<float4*>(acc));
+        check("moe_scatter_add4");
+        return;
+    }
     const dim3 grid((unsigned) n_u, (unsigned) ((N + 255) / 256));
     moe_scatter_add_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(Dm, u_tok, u_off, u_rows, u_w, acc);
     check("moe_scatter_add");

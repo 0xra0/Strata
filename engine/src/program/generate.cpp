@@ -626,6 +626,303 @@ cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_
 #endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
 }
+
+// P5 opt-in (STRATA_ADAPT_FAST_H2D=1, default 0): zero-allocation persistent pinned-affinity adapt worker
+// eliminating per-window pthread_create/sched_setaffinity/join overhead without taking pinned RAM away from
+// the OS GGUF page cache (mode =2 also enables 4-thread pinned bounce staging on boxes with spare RAM).
+int adapt_fast_h2d_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("STRATA_ADAPT_FAST_H2D");
+        if (e == nullptr) return 0;
+        if (std::strcmp(e, "1") == 0) return 1;
+        if (std::strcmp(e, "2") == 0) return 2;
+        return 0;
+    }();
+    return mode;
+}
+bool adapt_fast_h2d_env() { return adapt_fast_h2d_mode() > 0; }
+
+struct AdaptFastH2d {
+    struct State {
+        uint8_t* bounce = nullptr;
+        size_t slot_stride = 0;
+        size_t cap_slots = 0;
+        cudaStream_t bound_stream = nullptr;
+        cudaEvent_t bounce_ev = nullptr;
+        bool bounce_ev_live = false;
+        int dev = 0;
+
+        std::mutex job_mu;
+        std::condition_variable job_cv, done_cv;
+        std::function<bool()> job_fn;
+        bool job_has = false, job_busy = false, job_done = false, job_ok = true, stop = false, stopped = false;
+        std::thread coord_thr;
+
+        std::mutex cp_mu;
+        std::condition_variable cp_cv, cp_done_cv;
+        uint64_t cp_gen = 0;
+        const uint8_t* const* cp_srcs = nullptr;
+        const size_t* cp_lens = nullptr;
+        const char* cp_pinned = nullptr;
+        size_t cp_n = 0;
+        std::atomic<size_t> cp_next{0};
+        std::atomic<int> cp_active{0};
+        std::unique_ptr<std::atomic<int>[]> cp_ready;
+        std::vector<std::thread> copy_thrs;
+        int n_helpers = 0;
+
+        void drain_and_stop() noexcept {
+            if (stopped) return;
+            if (job_busy) {
+                std::unique_lock<std::mutex> lk(job_mu);
+                done_cv.wait(lk, [&] { return job_done; });
+                job_busy = false;
+                job_done = false;
+            }
+            {
+                std::lock_guard<std::mutex> lk1(job_mu);
+                std::lock_guard<std::mutex> lk2(cp_mu);
+                stop = true;
+            }
+            job_cv.notify_all();
+            cp_cv.notify_all();
+            cp_done_cv.notify_all();
+            if (coord_thr.joinable()) coord_thr.join();
+            for (std::thread& t : copy_thrs) if (t.joinable()) t.join();
+            if (bound_stream != nullptr) (void) cudaStreamSynchronize(bound_stream);
+            stopped = true;
+        }
+
+        ~State() {
+            drain_and_stop();
+            if (bounce_ev != nullptr) (void) cudaEventDestroy(bounce_ev);
+            if (bounce != nullptr) (void) cudaFreeHost(bounce);
+        }
+    };
+
+    std::unique_ptr<State> s_;   // nullptr when STRATA_ADAPT_FAST_H2D=0 (zero mutexes, zero heap bytes)
+
+    void init(int max_swaps, size_t max_blob, cudaStream_t st) {
+        const int mode = adapt_fast_h2d_mode();
+        if (mode <= 0 || max_swaps <= 0 || max_blob == 0 || st == nullptr) return;
+        s_ = std::make_unique<State>();
+        State& d = *s_;
+        d.bound_stream = st;
+        (void) cudaGetDevice(&d.dev);
+        d.cap_slots = (size_t) std::clamp(max_swaps, 1, 256);
+        d.slot_stride = (max_blob + 4095u) & ~size_t(4095u);
+        if (mode >= 2) {
+            if (strata::core::host_alloc_guarded((void**) &d.bounce, d.cap_slots * d.slot_stride, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                d.bounce = nullptr;
+            }
+            if (d.bounce != nullptr && cudaEventCreateWithFlags(&d.bounce_ev, cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cudaFreeHost(d.bounce);
+                d.bounce = nullptr;
+                d.bounce_ev = nullptr;
+            }
+            if (d.bounce == nullptr) {
+                std::fprintf(stderr, "strata: STRATA_ADAPT_FAST_H2D=2 bounce alloc unavailable; falling back to mode 1 worker\n");
+            }
+        }
+        if (d.bounce != nullptr) {
+            d.cp_ready.reset(new std::atomic<int>[d.cap_slots]);
+            for (size_t i = 0; i < d.cap_slots; ++i) d.cp_ready[i].store(0, std::memory_order_relaxed);
+            d.n_helpers = 3;   // 1 coordinator + 3 helpers = 4 threads across unpinned SMT siblings (CPUs 8..15)
+            d.copy_thrs.reserve((size_t) d.n_helpers);
+            State* dp = s_.get();
+            for (int t = 0; t < d.n_helpers; ++t) {
+                d.copy_thrs.emplace_back([dp] {
+                    strata::platform::name_this_thread("strata-adapt-cp");
+                    strata::aux_cpus::note_owned_thread();
+                    uint64_t seen = 0;
+                    for (;;) {
+                        {
+                            std::unique_lock<std::mutex> lk(dp->cp_mu);
+                            dp->cp_cv.wait(lk, [&] { return dp->stop || dp->cp_gen != seen; });
+                            if (dp->stop) return;
+                            seen = dp->cp_gen;
+                        }
+                        for (;;) {
+                            const size_t i = dp->cp_next.fetch_add(1, std::memory_order_acq_rel);
+                            if (i >= dp->cp_n) break;
+                            if (!dp->cp_pinned[i]) {
+                                std::memcpy(dp->bounce + i * dp->slot_stride, dp->cp_srcs[i], dp->cp_lens[i]);
+                                {
+                                    std::lock_guard<std::mutex> lk(dp->cp_mu);
+                                    dp->cp_ready[i].store(1, std::memory_order_release);
+                                }
+                                dp->cp_done_cv.notify_all();
+                            }
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(dp->cp_mu);
+                            dp->cp_active.fetch_sub(1, std::memory_order_acq_rel);
+                        }
+                        dp->cp_done_cv.notify_all();
+                    }
+                });
+            }
+        }
+        State* dp = s_.get();
+        d.coord_thr = std::thread([dp] {
+            strata::platform::name_this_thread("strata-adapt");
+            if (dp->bounce != nullptr) strata::aux_cpus::note_owned_thread();
+            else strata::aux_cpus::pin_current_thread();
+            if (dp->dev >= 0) (void) cudaSetDevice(dp->dev);
+            for (;;) {
+                std::function<bool()> fn;
+                {
+                    std::unique_lock<std::mutex> lk(dp->job_mu);
+                    dp->job_cv.wait(lk, [&] { return dp->stop || dp->job_has; });
+                    if (dp->stop && !dp->job_has) return;
+                    fn = std::move(dp->job_fn);
+                    dp->job_has = false;
+                }
+                bool r = false;
+                try {
+                    r = fn();
+                } catch (const std::exception& ex) {
+                    std::fprintf(stderr, "strata: adaptive refill worker exception: %s\n", ex.what());
+                    r = false;
+                } catch (...) {
+                    std::fprintf(stderr, "strata: adaptive refill worker unknown exception\n");
+                    r = false;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(dp->job_mu);
+                    dp->job_ok = r;
+                    dp->job_done = true;
+                }
+                dp->done_cv.notify_one();
+            }
+        });
+    }
+
+    bool ready_worker() const { return s_ != nullptr && s_->coord_thr.joinable(); }
+    bool busy() const { return s_ != nullptr && s_->job_busy; }
+    bool has_bounce() const { return s_ != nullptr && s_->bounce != nullptr; }
+    size_t cap_slots() const { return s_ != nullptr ? s_->cap_slots : 0; }
+    void shutdown() noexcept {
+        if (s_) {
+            s_->drain_and_stop();
+            s_.reset();
+        }
+    }
+
+    void launch(std::function<bool()> fn) {
+        if (!s_) return;
+        {
+            std::lock_guard<std::mutex> lk(s_->job_mu);
+            s_->job_fn = std::move(fn);
+            s_->job_has = true;
+            s_->job_busy = true;
+            s_->job_done = false;
+            s_->job_ok = true;
+        }
+        s_->job_cv.notify_one();
+    }
+
+    double wait(bool& ok_out) {
+        if (!s_ || !s_->job_busy) return 0.0;
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            std::unique_lock<std::mutex> lk(s_->job_mu);
+            s_->done_cv.wait(lk, [&] { return s_->job_done; });
+            ok_out = s_->job_ok;
+            s_->job_busy = false;
+            s_->job_done = false;
+        }
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    template <typename EmitFn>
+    bool stage_and_emit(const uint8_t* const* srcs, const size_t* lens, const char* is_pinned,
+                        size_t n, EmitFn&& emit) {
+        if (n == 0) return true;
+        if (!s_ || s_->bounce == nullptr) return false;
+        State& d = *s_;
+        if (d.bounce_ev_live) {
+            d.bounce_ev_live = false;
+            if (cudaEventSynchronize(d.bounce_ev) != cudaSuccess) {
+                std::fprintf(stderr, "strata: adaptive bounce event sync failed: %s\n",
+                             cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+        }
+        for (size_t i = 0; i < n; ++i) {
+            d.cp_ready[i].store(is_pinned[i] ? 1 : 0, std::memory_order_relaxed);
+        }
+        d.cp_srcs = srcs;
+        d.cp_lens = lens;
+        d.cp_pinned = is_pinned;
+        d.cp_n = n;
+        d.cp_next.store(0, std::memory_order_release);
+        if (d.n_helpers > 0) {
+            {
+                std::lock_guard<std::mutex> lk(d.cp_mu);
+                d.cp_active.store(d.n_helpers, std::memory_order_release);
+                ++d.cp_gen;
+            }
+            d.cp_cv.notify_all();
+        }
+        bool ok = true;
+        {
+            struct HelperDrainGuard {
+                State* st;
+                size_t total_n;
+                ~HelperDrainGuard() noexcept {
+                    st->cp_next.store(total_n, std::memory_order_release);
+                    if (st->cp_active.load(std::memory_order_acquire) != 0) {
+                        std::unique_lock<std::mutex> lk(st->cp_mu);
+                        st->cp_done_cv.wait(lk, [&] { return st->cp_active.load(std::memory_order_acquire) == 0; });
+                    }
+                    st->cp_srcs = nullptr;
+                    st->cp_lens = nullptr;
+                    st->cp_pinned = nullptr;
+                    st->cp_n = 0;
+                }
+            } helper_drain{&d, n};
+            size_t emit_i = 0;
+            while (emit_i < n) {
+                while (emit_i < n && d.cp_ready[emit_i].load(std::memory_order_acquire) != 0) {
+                    const uint8_t* p = is_pinned[emit_i] ? srcs[emit_i] : (d.bounce + emit_i * d.slot_stride);
+                    if (!emit(emit_i, p)) {
+                        ok = false;
+                        d.cp_next.store(n, std::memory_order_release);
+                        break;
+                    }
+                    ++emit_i;
+                }
+                if (!ok || emit_i >= n) break;
+                const size_t ci = d.cp_next.fetch_add(1, std::memory_order_acq_rel);
+                if (ci < n) {
+                    if (!is_pinned[ci]) {
+                        std::memcpy(d.bounce + ci * d.slot_stride, srcs[ci], lens[ci]);
+                        d.cp_ready[ci].store(1, std::memory_order_release);
+                    }
+                } else {
+                    std::unique_lock<std::mutex> lk(d.cp_mu);
+                    d.cp_done_cv.wait(lk, [&] {
+                        return d.stop ||
+                               d.cp_ready[emit_i].load(std::memory_order_acquire) != 0 ||
+                               d.cp_active.load(std::memory_order_acquire) == 0;
+                    });
+                }
+            }
+        }
+        if (d.bounce_ev != nullptr && d.bound_stream != nullptr) {
+            if (cudaEventRecord(d.bounce_ev, d.bound_stream) != cudaSuccess) {
+                std::fprintf(stderr, "strata: adaptive bounce event record failed: %s\n",
+                             cudaGetErrorString(cudaGetLastError()));
+                return false;
+            }
+            d.bounce_ev_live = true;
+        }
+        return ok;
+    }
+};
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
@@ -15207,6 +15504,13 @@ int main(int argc, char** argv) {
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        AdaptFastH2d fast_h2d;
+        if (adapt_fast_h2d_env() && !drive.d.usage.empty() && !multi_gpu && stages.empty() && o.adapt_swaps > 0) {
+            size_t max_blob_b = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                max_blob_b = std::max<size_t>(max_blob_b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+            fast_h2d.init(o.adapt_swaps, max_blob_b, adapt_stream);
+        }
         // 0.1.43 STRATA_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
         strata::core::AdaptGate agate;
         bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
@@ -15541,6 +15845,50 @@ int main(int argc, char** argv) {
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
+            if (fast_h2d.has_bounce() && !aov && dma_mode == 0 && !adapt_fence && !multi_gpu && stages.empty() &&
+                !swaps.empty() && swaps.size() <= fast_h2d.cap_slots()) {
+                const size_t ns = swaps.size();
+                std::vector<const uint8_t*> f_srcs(ns, nullptr);
+                std::vector<size_t> f_lens(ns, 0);
+                std::vector<char> f_pin(ns, 0);
+                std::vector<int32_t> f_slots(ns, -1);
+                for (size_t si = 0; si < ns; ++si) {
+                    const Swap& s = swaps[si];
+                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                    const int32_t slot = host_res[out];
+                    const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                    nib::guard_raw(s.layer, "the adaptive tier's copy in");
+                    if (slot < 0 || b == nullptr) {
+                        std::fprintf(stderr, "strata serve: adaptive swap copy failed (layer %d, slot %d, null source)\n",
+                                     (int) s.layer, (int) slot);
+                        return false;
+                    }
+                    f_srcs[si] = b;
+                    f_lens[si] = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    f_pin[si] = srcp->pinned(s.layer, s.in) ? 1 : 0;
+                    f_slots[si] = slot;
+                }
+                const bool emit_ok = fast_h2d.stage_and_emit(
+                    f_srcs.data(), f_lens.data(), f_pin.data(), ns,
+                    [&](size_t si, const uint8_t* src_ptr) -> bool {
+                        const Swap& s = swaps[si];
+                        const size_t in = (size_t) s.layer * g.n_expert + s.in;
+                        const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                        const int32_t slot = f_slots[si];
+                        if (adapt_copy_h2d(xcache.device_slot(slot), src_ptr, f_lens[si], adapt_stream) != cudaSuccess) {
+                            std::fprintf(stderr, "strata serve: adaptive swap copy failed (layer %d, slot %d, fast_h2d): %s\n",
+                                         (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
+                            return false;
+                        }
+                        main_live = true;
+                        host_res[out] = strata::core::kNotResident;
+                        srcp->prefetch(s.layer, s.out);
+                        pending.emplace_back((int32_t) in, slot);
+                        if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;
+                        return true;
+                    });
+                if (!emit_ok) return false;
+            } else
             for (size_t si = 0; si < swaps.size(); ++si) {
                 const Swap& s = swaps[si];
                 if (aov && (si == 0 || swaps[si - 1].layer != s.layer)) {
@@ -15627,6 +15975,10 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        struct AdaptFastH2dServeJoin {
+            AdaptFastH2d& h;
+            ~AdaptFastH2dServeJoin() noexcept { h.shutdown(); }
+        } fast_h2d_serve_join{fast_h2d};
         // ---- --adapt-async 1: the asynchronous adaptive tier (opt-in; the resident RAM mode, see the checks where
         // the RAM copy is built).  adapt() runs a whole round - choose, copy the evicted slots back with a stream sync,
         // copy the new experts in from the RAM copy - on a thread the decode loop joins after the draft: ~24 ms every
@@ -16038,6 +16390,9 @@ int main(int argc, char** argv) {
         // tier's swaps have landed AND the asynchronous round in flight is finished - a swap still copying could write a
         // slot the K/V is lent.  A failed refill is surfaced as ERR at the next tick (a_err).
         auto adapt_quiesce = [&] {
+            bool q_ok = true;
+            (void) fast_h2d.wait(q_ok);
+            if (!q_ok) a_err = true;
             cudaDeviceSynchronize();
             apply_pending(true);
             if (!adapt_tick(true)) {   // a failed round still has copies in flight: they land before any slot moves
@@ -23309,19 +23664,34 @@ int main(int argc, char** argv) {
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
+                auto join_adapt_serve = [&]() -> double {
+                    double w = fast_h2d.wait(adapt_ok);
+                    if (adapt_thr.joinable()) {
+                        const Clock::time_point taj0 = Clock::now();
+                        adapt_thr.join();
+                        w += std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
+                    }
+                    return w;
+                };
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
+                std::vector<float> adapt_usnap;
+                bool want_fast_adapt = false;
                 if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-                    auto usnap = snapshot_usage();
-                    adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    adapt_usnap = snapshot_usage();
+                    if (fast_h2d.ready_worker()) {
+                        want_fast_adapt = true;
+                    } else {
+                        adapt_thr = std::thread([&, u = std::move(adapt_usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                    }
                 }
                 if (!ver.commit(a + 1, err)) {
                     exit_if_gpu_fatal(err);
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    (void) join_adapt_serve();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
                 if (nonfinite_hit(ver, first_window ? "first decode" : "decode")) {   // #879: none of its tokens goes out
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    (void) join_adapt_serve();
                     if (!adapt_ok) {
                         std::printf("ERR an adaptive refill failed\n");
                         return 1;
@@ -23331,7 +23701,7 @@ int main(int argc, char** argv) {
                 }
                 // a merged window: the drafter's rows of the prompt tokens in it, as the prompt windows give them
                 if (merged && use_mtp && !mtp.prefill(ver.final_R_all(), window.data() + 1, T - 1, p, err)) {
-                    if (adapt_thr.joinable()) adapt_thr.join();
+                    (void) join_adapt_serve();
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
@@ -23344,10 +23714,10 @@ int main(int argc, char** argv) {
                     const Clock::time_point tk0 = Clock::now();
                     // queued on the idle drafter's own stream, overlapped with the other's draft; keep_sync() below waits before the next window rewrites the taps / rows
                     if (!req_df2) {
-                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.context_async(ver.tap_dev(), a + 1, p, err)) { (void) join_adapt_serve(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     } else if (use_mtp) {
-                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!mtp.prefill(ver.final_R_all(), outv.data(), a + 1, p, err, false)) { (void) join_adapt_serve(); std::printf("ERR %s\n", err.c_str()); return 1; }
                         keep_pending = true;
                     }
                     keep_ms += std::chrono::duration<double, std::milli>(Clock::now() - tk0).count();
@@ -23375,6 +23745,9 @@ int main(int argc, char** argv) {
                 ++rounds;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
+                if (want_fast_adapt) {
+                    fast_h2d.launch([&, u = std::move(adapt_usnap)] { return adapt(u); });
+                }
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < cap_now())
@@ -23386,7 +23759,7 @@ int main(int argc, char** argv) {
                 static const bool df2_end_update = std::getenv("STRATA_DF2_END_UPDATE") == nullptr || std::getenv("STRATA_DF2_END_UPDATE")[0] != '0';   // =0: the pre-fix behaviour (diagnostics)
                 if (df2_end_update && use_df2 && req_df2 && !merged && (eos || produced_n >= cap_now())) {
                     const float* tp_end = df2_win_taps(a + 1, err);   // (on a layer split: every stage's taps gathered onto the drafter's card)
-                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { if (adapt_thr.joinable()) adapt_thr.join(); std::printf("ERR %s\n", err.c_str()); return 1; }
+                    if (tp_end == nullptr || !df2.context(tp_end, a + 1, p, err)) { (void) join_adapt_serve(); std::printf("ERR %s\n", err.c_str()); return 1; }
                 }
 #endif
                 const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
@@ -23406,10 +23779,8 @@ int main(int argc, char** argv) {
                     if (rounds > 0 && (rounds % 256) == 0) refresh_rsm_warm();
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
-                if (adapt_thr.joinable()) {
-                    const Clock::time_point taj0 = Clock::now();
-                    adapt_thr.join();
-                    const double asw_join = std::chrono::duration<double, std::milli>(Clock::now() - taj0).count();
+                if (fast_h2d.busy() || adapt_thr.joinable()) {
+                    const double asw_join = join_adapt_serve();
                     dt_adapt_join += asw_join;
                     asw_wait_ms += asw_join;
                 }
@@ -24955,6 +25326,13 @@ int main(int argc, char** argv) {
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
         int64_t adapt_rounds = 0;   // counted here: `rounds` is declared below the adapt lambda
+        AdaptFastH2d fast_h2d_gen;
+        if (adapt_fast_h2d_env() && !drive.d.usage.empty() && !multi_gpu && o.adapt_swaps > 0 && adapt_stream != nullptr) {
+            size_t max_blob_b = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                max_blob_b = std::max<size_t>(max_blob_b, (size_t) strata::kernels::cpu::expert_layout().blob_bytes(l));
+            fast_h2d_gen.init(o.adapt_swaps, max_blob_b, adapt_stream);
+        }
         auto apply_pending = [&](bool wait) {
             if (pending.empty()) return;
             // STRATA_TRACE_ADAPT=1: whether a round's copies had landed when the next window read the table
@@ -25066,6 +25444,47 @@ int main(int argc, char** argv) {
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
+            if (fast_h2d_gen.has_bounce() && dma_mode == 0 && !multi_gpu && !swaps.empty() &&
+                swaps.size() <= fast_h2d_gen.cap_slots()) {
+                const size_t ns = swaps.size();
+                std::vector<const uint8_t*> f_srcs(ns, nullptr);
+                std::vector<size_t> f_lens(ns, 0);
+                std::vector<char> f_pin(ns, 0);
+                std::vector<int32_t> f_slots(ns, -1);
+                for (size_t si = 0; si < ns; ++si) {
+                    const Swap& s = swaps[si];
+                    const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                    const int32_t slot = host_res[out];
+                    const uint8_t* b = srcp->blob_stable(s.layer, s.in);
+                    nib::guard_raw(s.layer, "the adaptive refill's copy in");
+                    if (slot < 0 || b == nullptr) {
+                        std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
+                        return false;
+                    }
+                    f_srcs[si] = b;
+                    f_lens[si] = (size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer);
+                    f_pin[si] = srcp->pinned(s.layer, s.in) ? 1 : 0;
+                    f_slots[si] = slot;
+                }
+                const bool emit_ok = fast_h2d_gen.stage_and_emit(
+                    f_srcs.data(), f_lens.data(), f_pin.data(), ns,
+                    [&](size_t si, const uint8_t* src_ptr) -> bool {
+                        const Swap& s = swaps[si];
+                        const size_t in = (size_t) s.layer * g.n_expert + s.in;
+                        const size_t out = (size_t) s.layer * g.n_expert + s.out;
+                        const int32_t slot = f_slots[si];
+                        if (adapt_copy_h2d(xcache.device_slot(slot), src_ptr, f_lens[si], adapt_stream) != cudaSuccess) {
+                            std::fprintf(stderr, "strata generate: an adaptive refill failed\n");
+                            return false;
+                        }
+                        host_res[out] = strata::core::kNotResident;
+                        srcp->prefetch(s.layer, s.out);
+                        pending.emplace_back((int32_t) in, slot);
+                        if (!drive.d.in_flight.empty()) drive.d.in_flight[in] = 1;
+                        return true;
+                    });
+                if (!emit_ok) return false;
+            } else
             for (const Swap& s : swaps) {
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
@@ -25107,6 +25526,10 @@ int main(int argc, char** argv) {
             ms_adapt += std::chrono::duration<double, std::milli>(Clock::now() - ta).count();
             return true;
         };
+        struct AdaptFastH2dGenJoin {
+            AdaptFastH2d& h;
+            ~AdaptFastH2dGenJoin() noexcept { h.shutdown(); }
+        } fast_h2d_gen_join{fast_h2d_gen};
         int64_t p = spec_pos;
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
@@ -25514,14 +25937,24 @@ int main(int argc, char** argv) {
             // GPU commits and drafts; it touches only the residency tables, which nothing reads until the next window
             std::thread adapt_thr;
             bool adapt_ok = true;
+            auto join_adapt_gen = [&]() {
+                (void) fast_h2d_gen.wait(adapt_ok);
+                if (adapt_thr.joinable()) adapt_thr.join();
+            };
+            std::vector<float> adapt_usnap_gen;
+            bool want_fast_adapt_gen = false;
             if (!drive.d.usage.empty() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
-                std::vector<float> usnap = drive.d.usage;
+                adapt_usnap_gen = drive.d.usage;
                 for (float& v : drive.d.usage) v *= o.adapt_decay;
-                adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                if (fast_h2d_gen.ready_worker()) {
+                    want_fast_adapt_gen = true;
+                } else {
+                    adapt_thr = std::thread([&, u = std::move(adapt_usnap_gen)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
+                }
             }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             if (!ver.commit(a + 1, err)) {
-                if (adapt_thr.joinable()) adapt_thr.join();
+                join_adapt_gen();
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
@@ -25540,14 +25973,18 @@ int main(int argc, char** argv) {
                 if (!follow.empty()) { follow_differ += fdiff[(size_t) i]; ++follow_emitted; }
             }
             if (eos) {
-                if (adapt_thr.joinable()) adapt_thr.join();
+                join_adapt_gen();
+                if (!adapt_ok) return 1;
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
+            }
+            if (want_fast_adapt_gen) {
+                fast_h2d_gen.launch([&, u = std::move(adapt_usnap_gen)] { return adapt(u); });
             }
             generation = {};
             const GatedDraftLimit draft_limit(mtp, gated_proposal, S_mtp, p + a + 1, o.max_context);
             const bool drafted = !draft_on || (int64_t) produced.size() >= max_new || draft_next(T, a);
-            if (adapt_thr.joinable()) adapt_thr.join();
+            join_adapt_gen();
             if (!adapt_ok) return 1;
             if (!drafted) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
