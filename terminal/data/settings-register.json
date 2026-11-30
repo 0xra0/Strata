@@ -405,6 +405,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_FAST_H2D",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 653,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "strata-p5",
+   "note": "P5 opt-in, default OFF (=1: zero-allocation persistent pinned-affinity strata-adapt worker eliminating per-window pthread_create/sched_setaffinity/join without consuming OS page-cache RAM; =2: also enables 4-thread pinned bounce staging when spare host RAM is available).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_FETCH",
    "backends": [
     "cuda-hip"
@@ -7974,6 +8007,39 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] diagnostic / trace / measurement switch by name or by code, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_RDNA2",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 2151,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ab8cc3cd4a",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "ab8cc3cd4a",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "strata-v3",
+   "note": "P4 research, default OFF; literal 1 enables per-shape Q4_0 GEMM auto-dispatch (variants 21/30/31/38) on the 8 measured Flash-Next DFlash2 geometries on 80-CU gfx1030 Wave32 when STRATA_DF2_GEMM4 is unset/0, falling back to 17 on unmeasured shapes. Bitwise equal to variant 1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -24628,6 +24694,80 @@
    "status": "research",
    "owner": "kernels",
    "note": "V3 research, default OFF (integer parser, enabled only when parsed value equals 1). Exact packed unpack/sign arithmetic for eligible RDNA2 OWN-I8 paths; preserves tile selection, dot terms and floating-point accumulation order. The existing supported-format/device guards remain in force. See reports/v3/VALIDATION_SAFETY.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_I8_RDNA2_P5",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 0,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 463
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 467
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 493
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 807
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 815
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 819
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 843
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 845
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 850
+    },
+    {
+     "file": "engine/src/kernels/native_i8_parity.cpp",
+     "line": 877
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "strata-p5",
+   "note": "P5 opt-in, default OFF; only literal 1 enables it. On gfx1030/gfx1031/gfx1032 OWN-I8 prefill, selects 128x64 single-buffer (TM=12, 2 blocks/CU) for medium expert groups (avg in [32/40, 96)) and extends 128x128 single-buffer (TM=10/13, 2 blocks/CU with L1 grid read on IQ2_S) to all 48/48 layers for avg >= 96.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46630,6 +46770,39 @@
    "retired_in": "0.2.13"
   },
   {
+   "name": "STRATA_MMVQ_RDNA2_IL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4159,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ab8cc3cd4a",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "ab8cc3cd4a",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "strata-v3",
+   "note": "P4 research, default OFF; literal 1 enables exact interleaved Q8_1 native_mmvq_il dispatch on 80-CU gfx1030 Wave32 (multiProcessorCount==40) using the 2-run measured kIlRows_1030 / kIlRows58_1030 / kIl1Rows_1030 tables across T=1..8. Yields vocab/head matrices (n_out>=32768) to rdna_kq_mmvq when STRATA_RDNA2_HEAD=1 is active so operator bit-exactness with V3 is preserved.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_RDNA2_ROWS",
    "backends": [
     "hip"
@@ -54157,6 +54330,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_P5_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1012,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 2943,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "strata-p5",
+   "note": "P5 opt-in, default OFF; only literal 1 enables it. Zero-extra-memory prefill optimization: offloads layer-major OWN-I8 H2D staging onto a dedicated async worker across the full borrowed device ring, enables unrouted group-flush deferral in streamed OWN-I8, and uses float4 (dwordx4) bit-identical moe_scatter_add.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_PAD",
    "backends": [
     "cuda-hip",
@@ -57384,6 +57596,45 @@
    "status": "default",
    "owner": "core",
    "note": "the CPU pool's per-expert dependency queue (a layer's down rows start when its gate/up rows are done); bit-exact, window -2.9% on an RTX 5090 + EPYC box (RESULTS-BW-G.md); =0 is the way back",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POOL_DEP_Q2",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/pool_dep_q2_parity.cpp",
+     "line": 1,
+     "backend": "cpu",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cpu/pool.cpp",
+     "line": 1700,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "ab8cc3cd4a",
+   "first_date": "2026-11-28",
+   "since": null,
+   "last_commit": "ab8cc3cd4a",
+   "last_date": "2026-11-28",
+   "status": "research",
+   "owner": "strata-v3",
+   "note": "P4 research, default OFF; literal 1 extends the CPU ExpertPool one-batch mode-7 dependency path (STRATA_POOL_DEP) to Q2_0 down layers when n_ff == FF and n_embd == H, quantizing per-expert ActQ in parallel without the inter-phase barrier. Bitwise equal to mode 5/6 (pool_dep_q2_parity).",
    "retire_after": "",
    "retired_in": ""
   },

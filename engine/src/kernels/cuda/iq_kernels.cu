@@ -7471,7 +7471,8 @@ void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 size_t native_expert_i8_smem_limit() noexcept { return i8_smem_limit(); }
 
 NativeExpertI8Launch native_expert_i8_last_launch() noexcept {
-    NativeExpertI8Launch result{g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err};
+    NativeExpertI8Launch result{g_i8_last.tile, g_i8_last.gu_bytes, g_i8_last.down_bytes, g_i8_last.gu_err, g_i8_last.down_err,
+                                g_i8_last.gu_tile, g_i8_last.down_tile};
 #if defined(__HIPCC__)
     // Bench-only introspection: no HIP resource query is performed by native_expert_i8 itself.
     const auto query = [&](const void* kernel, size_t dynamic_bytes) {
