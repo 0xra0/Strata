@@ -73,6 +73,11 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-12-05: AMD Radeon RX 6800 16 GB (gfx1030), Ryzen 7 5700X, 47 GiB RAM](bench-results/2026-12-05-community-rx6800-qwen4-35b-a3b/README.md):
+  a local port of PR #7774 (qwen4exp/q4_lite) built for gfx1030, Unsloth UD-IQ4_XS, 131,072-token context, `--kv int8`:
+  chat decode 53.8 tok/s, prompts 996/1,042 tok/s at 4K/16K, agent cache hit 69.6 %; MTP sidecar +9 % decode
+  (58.8 tok/s, 38.2 % acceptance). One undiagnosed engine `SIGABRT` on a 16K prompt (2 of 3 runs survived);
+  no recall or thinking-mode test. First RDNA2 numbers for this model.
 
 ## Run the standard benchmark
 
