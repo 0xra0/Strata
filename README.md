@@ -44,14 +44,34 @@ We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where 
 
 ---
 
-Strata runs **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (and its Coder, Swift 1.5, and Unsloth variants) directly on consumer gaming hardware. By orchestrating a hybrid memory architecture across your GPU VRAM, host system RAM, and storage tiers, Strata enables a 125-billion parameter mixture-of-experts (MoE) model to run entirely locally without requiring enterprise server clusters.
+Strata runs **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** and **[Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)** (and its Coder, Swift 1.5, and Unsloth variants) directly on consumer gaming hardware. By orchestrating a hybrid memory architecture across your GPU VRAM, host system RAM, and storage tiers, Strata enables a 125-billion parameter mixture-of-experts (MoE) model to run entirely locally without requiring enterprise server clusters.
 
 This repository includes **advanced memory lifecycle management, dynamic working-set replacement, kernel-level swap prefetching, cache-avoidant prompt streaming, and reasoning recovery enhancements**.
 
 ---
 
+## New in this fork: Qwen4-35B-A3B (q4_lite)
+
+This fork carries a port of [PR #7774](https://github.com/Niko1221/Strata/pull/7774): **Qwen4-35B-A3B** (`qwen4exp`, the same architecture as Flash-Next at the q4_lite shape) runs on it, including on **AMD RDNA2 cards** the PR was not measured on.
+
+- The engine accepts the official Unsloth GGUF's in-file MTP block, the trunk view comes out of `terminal/tools/qwen4_split_gguf.py`, the pack from `terminal/tools/iq_pack.py`, and the MTP sidecar converts with `terminal/tools/mtp_qwen4_rt.py`. The recipe is in `docs/QWEN4_35B.md`.
+- Prebuilt binaries are in the [v0.1.69 release](https://github.com/0xra0/Strata/releases/tag/v0.1.69): `strata-q4lite-gfx1030` (this model), `strata-flashnext-gfx1030` (Flash-Next), and the CPU `strata-vision` reader. They are gfx1030 builds and need a ROCm 7.x runtime on the host.
+- Measured on one **RX 6800 16 GB** with Unsloth UD-IQ4_XS, 128k context, int8 KV ([full report](docs/bench-results/2026-12-05-community-rx6800-qwen4-35b-a3b/README.md)):
+
+| Test | Result |
+| :--- | :---: |
+| Chat decode | **53.8 tok/s** |
+| Chat decode with the MTP drafter | **58.8 tok/s** (38.2 % draft acceptance) |
+| Prompt ingestion (4K / 16K) | 996 / 1,042 tok/s |
+| Agent turn decode, 69.6 % cache hit | 53.4 tok/s |
+
+Fits a 16 GB GPU + ~36 GB free RAM. No needle, thinking-mode, or concurrency testing has been done on this card yet; one 16K prompt request hit an undiagnosed engine abort (reported in the benchmark folder).
+
+---
+
 ## Table of Contents
 
+- [New in this fork: Qwen4-35B-A3B (q4_lite)](#new-in-this-fork-qwen4-35b-a3b-q4_lite)
 - [Key Enhancements in this Release](#key-enhancements-in-this-release)
 - [Performance & Benchmarks](#performance--benchmarks)
 - [Hardware Requirements](#hardware-requirements)
