@@ -428,6 +428,13 @@ class PreTokenizerType(unittest.TestCase):
                 self.assertIn(repr(p), str(cm.exception))
                 self.assertIsInstance(cm.exception, ValueError)       # callers that catch ValueError keep working
 
+    def test_qwen4_is_qwen35_with_ignore_merges(self):
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
+        t = ST.Tokenizer(["a", "b", "ab"], ["a b"], None, "qwen4")
+        self.assertTrue(t.ignore_merges)
+        t35 = ST.Tokenizer(["a", "b", "ab"], ["a b"], None, "qwen35")
+        self.assertFalse(t35.ignore_merges)
+
     def test_from_gguf_refuses_an_unknown_type(self):
         import tempfile
         import struct
