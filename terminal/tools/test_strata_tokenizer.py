@@ -419,13 +419,21 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q2, ["a", "\u0301-"])
 
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        # "qwen4" (Qwen4-35B-A3B) is a known type since the qwen4exp support: qwen35's rule with ignore_merges on.
+        for p in ("qwen3", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
                     ST.Tokenizer([chr(i) for i in range(4)], [], None, p)
                 self.assertIn(repr(p), str(cm.exception))
                 self.assertIsInstance(cm.exception, ValueError)       # callers that catch ValueError keep working
+
+    def test_qwen4_is_qwen35_with_ignore_merges(self):
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
+        t = ST.Tokenizer(["a", "b", "ab"], ["a b"], None, "qwen4")
+        self.assertTrue(t.ignore_merges)
+        t35 = ST.Tokenizer(["a", "b", "ab"], ["a b"], None, "qwen35")
+        self.assertFalse(t35.ignore_merges)
 
     def test_from_gguf_refuses_an_unknown_type(self):
         import tempfile
@@ -434,7 +442,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "qwen9")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
