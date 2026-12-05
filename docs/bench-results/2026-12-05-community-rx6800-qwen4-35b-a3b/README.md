@@ -35,6 +35,8 @@ uncommitted work, so these numbers belong to that port, not to a released engine
 - Context: 131,072 tokens; `--kv int8`; `--prefill 4096`; `--expert-cache auto`;
   `--vram-reserve-mib 512`; `--spec 2` (lookup drafting, no drafter model); one parallel slot;
   single card (`gpu: [0]`). Thinking off, temperature 0 for the suite.
+- `STRATA_HIP_ADAPT_KERNEL_COPY=1` in the engine's environment (the gfx1030 SDMA-copy hang
+  workaround; see "Failed and skipped").
 - Vision: the own-tower `strata-vision` (source build, 2026-12-04) with the repo's
   `mmproj-BF16.gguf`, on the CPU. It answered the run config's picture requests during the bench
   window; the image path was not benchmarked.
@@ -98,10 +100,16 @@ is not a median; treat the row as an indication.
 
 ### Failed and skipped
 
-- One of the three 16K prompt requests killed the engine (`SIGABRT`); the server restarted it and
-  the two remaining runs completed. The engine's stderr of that moment was overwritten by the
-  later MTP restart, so the abort is not diagnosed. The two surviving runs are the 16K row above;
-  treat its median as 2 of 3 runs. `results.json` records the failure.
+- **Diagnosed after publication of the first numbers**: one of the three 16K prompt requests (and, in a
+  later run, the agent session) ended with the engine stopping itself: `no progress for 60 s during a
+  request (reading the prompt (batched): waiting for the GPU (attention, router) at layer 3 ...)`.
+  The engine's stall report showed 584 MiB of VRAM free at request start and "the AMD driver pauses all
+  of the engine's GPU work while Linux moves memory the GPU uses" - the batched prompt read stalled
+  waiting for the GPU right after the conversation cache had parked 1.66 GB.
+  This is the documented gfx1030 hang class, and the documented workaround fixed it:
+  **`STRATA_HIP_ADAPT_KERNEL_COPY=1`** (adaptive-tier swaps copied by a kernel instead of the SDMA
+  engine, docs/AMD_HIP.md) - with it the full suite ran twice with **0 failures**, agent session and
+  16K included. The flag is now in the run config's `env`.
 - The suite's concurrency test was not run; no `--long` (32K) prompt was run.
 
 ## Correctness and limitations
