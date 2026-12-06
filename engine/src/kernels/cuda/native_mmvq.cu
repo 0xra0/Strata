@@ -62,6 +62,7 @@
 namespace strata::kernels {
 
 bool rdna_q6k_enabled();
+bool rdna_mmvq_takes(int type, int ncols);
 bool rdna_q6k_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
@@ -747,7 +748,7 @@ __device__ __forceinline__ float q6_q8_dot_fast(int vl, int vh, const int* __res
     }
     return d * sumf;
 }
-#endif  // !__HIPCC__
+#endif  // !STRATA_HIP_GFX906
 
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
@@ -2587,7 +2588,7 @@ __global__ void native_quantize_q8_1_il_kernel(const float* __restrict__ x, Q81B
     if (lane == 0) dl[std::size_t(b) * cp + c] = __low2float(ds);
 }
 
-#endif  // !__HIPCC__
+#endif  // !STRATA_HIP_GFX906
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K, int max_cols = MAX_NCOLS) {
     if (n_in <= 0 || n_in % block_elems != 0) {
@@ -4168,7 +4169,7 @@ constexpr IlRows58 kIlRows58_1030[] = {
     {23, {{0, 0, 2, 2, 2}, {0, 0, 2, 2, 2}, {1, 1, 2, 2, 2}, {1, 1, 1, 1, 1}}},   // IQ4_XS
     {12, {{1, 0, 2, 2, 2}, {1, 0, 1, 1, 1}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
     {13, {{1, 0, 1, 1, 2}, {1, 1, 1, 1, 1}, {2, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q5_K
-    {14, {{0, 0, 2, 2, 2}, {0, 1, 2, 2, 2}, {0, 1, 1, 1, 1}, {0, 2, 2, 2, 2}}},   // Q6_K
+    {14, {{1, 1, 1, 2, 2}, {1, 1, 1, 2, 2}, {1, 1, 1, 1, 1}, {2, 2, 2, 2, 2}}},   // Q6_K (gfx1030 q4_lite n_in=2048 measured)
     {11, {{2, 2, 2, 2, 2}, {1, 0, 1, 1, 1}, {1, 0, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q3_K
 };
 struct Il58Arch { int cc; const IlRows58* t; size_t n; };
@@ -4326,7 +4327,7 @@ int il_cc() {
     int cur = cc[dev].load(std::memory_order_relaxed);
     if (cur == 0) {
         cudaDeviceProp p{};
-        cur = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 && p.multiProcessorCount == 40 &&
+        cur = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
                std::strncmp(p.gcnArchName, "gfx1030", 7) == 0 &&
                (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':')) ? 1030 : -1;
         (void) cudaGetLastError();
@@ -4352,7 +4353,7 @@ int il_cc() {
         if (cc[dev] == 72) cc[dev] = 70;   // Jetson Xavier (sm_72) uses the Volta (sm_70) interleaved tables
         cudaGetLastError();
     }
-    return cc[dev] > 0 ? cc[dev] : 0;
+    return cc[dev];
 #endif
 }
 int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
@@ -4433,11 +4434,14 @@ bool il_arch_ok() {
 bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out) {
     if (ncols < 1 || ncols > 8 || !g_multi_exact || !il_arch_ok()) return false;
 #if defined(__HIPCC__)
+#if defined(__HIPCC__)
     // When STRATA_RDNA2_HEAD=1 (or STRATA_RDNA_Q6K=1) is active, vocab/head matrices (n_out >= 32768) already dispatch
     // to rdna_kq_mmvq / rdna_q6k_mmvq (permlanex16 DPP reduction, faster on 65536 draft head and T=7 248320 LM head).
     // Yielding to it preserves 100% operator bit-exactness with V3's STRATA_RDNA2_HEAD=1 baseline while keeping
     // native_mmvq_il active when STRATA_RDNA2_HEAD=0 or inside mmvq_il_parity (g_tune_rows != 0 || g_il_pf >= 0).
     if (g_tune_rows == 0 && g_il_pf < 0 && n_out >= 32768 && rdna_q6k_enabled()) return false;
+    if (rdna_mmvq_takes(ggml_type, ncols)) return false;
+#endif
 #endif
     // When coalesced INT8 Tensor Core dense GEMM covers this shape (T >= min_t, n_out >= 1024), decline native_mmvq_il
     // so callers skip the redundant q8_1_interleave launch and dispatch straight into dense_i8_tc_mmvq via native_mmvq.
@@ -4474,7 +4478,7 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     launch_check();
 }
 
-#else  // HIP: no interleaved path
+#else  // gfx906 (Wave64): no interleaved path
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");
@@ -4490,6 +4494,6 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
 }
 void native_mmvq_il_tune(int) {}
 void native_mmvq_il_pf(int) {}
-#endif  // !__HIPCC__
+#endif  // !STRATA_HIP_GFX906
 
 } // namespace strata::kernels
