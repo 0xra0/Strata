@@ -73,6 +73,15 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-12-06: AMD Radeon RX 6800 16 GB (gfx1030), Ryzen 7 5700X, 47 GiB RAM](bench-results/2026-12-06-community-rx6800-qwen4-35b-a3b-qwen4rdna2/README.md):
+  the same machine and UD-IQ4_XS pack as the 2026-12-05 report, with the engine switched to the
+  [unixyo/strata-rdna2-gfx1030-recipe](https://github.com/unixyo/strata-rdna2-gfx1030-recipe)
+  qwen4 patch series (`0001..0007` on Strata `4e4ec7e28`, applied clean, all ten parity gates
+  passing): chat decode 53.8 -> 58.6 tok/s (+8.9 %), agent decode 53.4 -> 58.8 tok/s (+10.1 %),
+  prefill -1.3/-1.4 % at 4K/16K (983.6/1027.4 tok/s), TTFT better on every test; MTP sidecar
+  58.8 -> 66.4 tok/s (+12.9 %) at the same 39 % acceptance. Zero request failures and no GPU
+  pauses (the previous report's 16K/agent stall did not recur). Q6_K-specific kernels and DFlash2
+  not applicable to this pack; no quality benchmark.
 - [2026-12-05: AMD Radeon RX 6800 16 GB (gfx1030), Ryzen 7 5700X, 47 GiB RAM](bench-results/2026-12-05-community-rx6800-qwen4-35b-a3b/README.md):
   a local port of PR #7774 (qwen4exp/q4_lite) built for gfx1030, Unsloth UD-IQ4_XS, 131,072-token context, `--kv int8`:
   chat decode 53.8 tok/s, prompts 996/1,042 tok/s at 4K/16K, agent cache hit 69.6 %; MTP sidecar +9 % decode
