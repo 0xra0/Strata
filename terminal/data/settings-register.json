@@ -24781,190 +24781,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_I8_RDNA2_P5",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 0,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 463
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 467
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 493
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 807
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 815
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 819
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 843
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 845
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 850
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 877
-    }
-   ],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "strata-p5",
-   "note": "P5 opt-in, default OFF; only literal 1 enables it. On gfx1030/gfx1031/gfx1032 OWN-I8 prefill, selects 128x64 single-buffer (TM=12, 2 blocks/CU) for medium expert groups (avg in [32/40, 96)) and extends 128x128 single-buffer (TM=10/13, 2 blocks/CU with L1 grid read on IQ2_S) to all 48/48 layers for avg >= 96.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_I8_RDNA2_SINGLE",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 0,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 386
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 389
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 614
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 617
-    },
-    {
-     "file": "engine/src/kernels/native_i8_parity.cpp",
-     "line": 715
-    }
-   ],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "research",
-   "owner": "strata-v3",
-   "note": "V3 research, default OFF; only literal 1 enables it. On eligible gfx1030/gfx1031/gfx1032, changes an already-resolved tile-8 OWN-I8 call to the exact 128x128 single-LDS-buffer kernel only for IQ3_XXS/IQ3_S gate-up and IQ4_NL/Q2_0 down. Smaller tiles, unsupported types and shared-memory fallbacks stay unchanged. STRATA_I8_TM=10 is the diagnostic selector. See reports/v3/VALIDATION_SAFETY.md.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_I8_RDNA2_V4",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 0,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": "0",
-   "engine_sets": [
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 11
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 27
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 30
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 86
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 111
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 144
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 152
-    },
-    {
-     "file": "engine/src/kernels/native_i8_v4_bench.inc",
-     "line": 210
-    }
-   ],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "research",
-   "owner": "strata-v4",
-   "note": "V4 research, default OFF; only literal 1 enables automatic OWN-I8 tile 15 when no explicit STRATA_I8_TM is set and the tile-selection average cap_entries/cap_groups is at least 128. Requires HIP RDNA2 gfx1030/gfx1031/gfx1032, gate-up type 16/17/18/21/22, down type 20/42, n_embd divisible by 128, n_ff divisible by 64, and actual single-buffer LDS within the device/diagnostic shared-memory limit. Tile 15 selects the full 128-row specialization once outside the K loop, hoisting per-entry predicates from sdot4; tail tiles keep the guarded specialization and single-buffer staging/FP order is unchanged. STRATA_I8_TM=15 is the diagnostic selector; tile 14 raw register prefetch remains explicit-only. Smaller groups and unsupported shapes retain existing dispatch. See REPORT_V4_STRATA.md.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_I8_SM70",
    "backends": [
     "cuda-hip"
@@ -70462,6 +70278,41 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "Opt-in expert-indexed CUDA resident_plan kernel: 0 legacy (default), 1 exact legacy group order, 2 hot-first LPT order (bitwise MoE output).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RESIDENT_SWAP_PREFETCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_source.cpp",
+     "line": 3585,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/RESIDENT_SWAP_PREFETCH.md:18"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "shipped",
+   "owner": "",
+   "note": "Opt-in (default off): the routing lookahead worker also issues MADV_WILLNEED swap read-ahead for predicted resident experts that Linux has paged out.",
    "retire_after": "",
    "retired_in": ""
   },

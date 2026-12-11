@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 185 folders and 3 loose files, 2614 files in all.
 
 
 ## 2026-09
@@ -194,6 +194,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-05-community-3x-rtx-2080-ti-layer-split](2026-12-05-community-3x-rtx-2080-ti-layer-split/) | Community benchmark: 3x RTX 2080 Ti (11 GB), layer split auto vs a tuned split | 11 |
 | [2026-12-05-community-instinct-mi50-qwen4](2026-12-05-community-instinct-mi50-qwen4/) | Community benchmark on Radeon Instinct MI50 32GB | 3 |
 | [2026-12-05-community-rx-9070-xt-linux-hip](2026-12-05-community-rx-9070-xt-linux-hip/) | Community benchmark on AMD Radeon RX 9070 XT (16 GiB, Linux HIP) | 73 |
+| [2026-12-05-community-rx6800-qwen4-35b-a3b](2026-12-05-community-rx6800-qwen4-35b-a3b/) | Community benchmark: AMD Radeon RX 6800 16 GB (gfx1030), Qwen4-35B-A3B | 2 |
 | [2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2](2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 10 |
 | [2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl](2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/) | [Benchmark] LattePanda Sigma 2 (Arc B390 iGPU, Panther Lake, 61 GB shared LPDDR5, Linux) / Qwen4-35B-A3B UD-Q4_K_XL / Community — 262K context on a... | 1 |
 | [2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs](2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on Quadro P6000 | 2 |
@@ -203,6 +204,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop](2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/) | [Benchmark] RTX 5070 12 GB: Qwen4-35B-A3B Ultra (third-party abliterated .strata, Loop on), 21 tok/s decode, 728 tok/s at 16K | 1 |
 | [2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k](2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/) | Community benchmark: Qwen4-35B-A3B Q6_K, 384K configured, on one RX 6900 XT 16 GB (gfx1030), custom build | 22 |
 | [2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl](2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/) | [Benchmark] RX 7900 XTX (gfx1100, Windows, 32 GB RAM) / Qwen4-35B-A3B UD-Q4_K_XL / Community — headroom 4 GiB restores the full lend region | 1 |
+| [2026-12-06-community-rx6800-qwen4-35b-a3b-qwen4rdna2](2026-12-06-community-rx6800-qwen4-35b-a3b-qwen4rdna2/) | Community benchmark: AMD Radeon RX 6800 16 GB (gfx1030), Qwen4-35B-A3B on the unixyo qwen4-rdna2 patch stack | 2 |
 | [2026-12-06-community-rx9070xt-gyro-s](2026-12-06-community-rx9070xt-gyro-s/) | Community benchmark on Radeon RX 9070 XT (gfx1201) — Qwen3.8-Flash-Next Gyro-S TQ1_0 | 3 |
 | [2026-12-06-community-rx9070xt-qwen4-reserve1280](2026-12-06-community-rx9070xt-qwen4-reserve1280/) | Community benchmark on Radeon RX 9070 XT (gfx1201) — Qwen4-35B-A3B UD-IQ3_XXS at --vram-reserve-mib 1280 | 3 |
 | [2026-12-06-standard-gtx-1080-ti-5f7120cf](2026-12-06-standard-gtx-1080-ti-5f7120cf/) | Strata standard benchmark: NVIDIA GeForce GTX 1080 Ti | 7 |

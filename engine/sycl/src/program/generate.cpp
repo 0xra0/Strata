@@ -7702,7 +7702,7 @@ int main(int argc, char **argv) try {
                          (double) src.resident_bytes() / 1073741824.0,
                          src.complement_pinned() ? "page-locked" : src.locked_bytes() > 0 ? "locked" : "pageable",
                          (long long) xcache.resident(),
-                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange available RAM experts with the GPU cache; uncovered experts use the file tier"
+                         o.adapt_every > 0 && o.adapt_swaps > 0 ? "exchange them with the GPU cache (no file reads)"
                                                                 : "off");
         } else if (o.resident_soft) {
             std::fprintf(stderr, "strata generate: WARNING: the resident RAM mode does not fit (%s); the experts the "
@@ -10247,15 +10247,6 @@ int main(int argc, char **argv) try {
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
         std::vector<float> img_rows;
-        strata::core::VisionRecords image_map;
-        const bool use_image_mmap = [] {
-#if defined(__linux__)
-            const char* v = std::getenv("STRATA_VISION_MMAP");
-            return v != nullptr && std::atoi(v) != 0;
-#else
-            return false;
-#endif
-        }();
         std::vector<const float*> row_ptr;
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs (a game, a CAD session), or grows it back towards its full
@@ -10930,20 +10921,6 @@ int main(int argc, char **argv) try {
                 if (!pump(false)) return false;
             return true;
         };
-        const bool idle_shadow_requested = [] {
-            const char* v = std::getenv("STRATA_MEMORY_LIFECYCLE");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
-        // Concurrent slots, split stages, Foresight and asynchronous adaptation
-        // need a different ownership fence. Keep their existing paths untouched.
-        const bool idle_shadow_on = idle_shadow_requested && o.batch == 0 && !piped && !pipe && !ajob &&
-                                    stages.empty() && !peer.valid() && srcp == &src && src.complement_ready();
-        bool idle_shadow_noted = false;
-        bool idle_shadow_gpu_trusted = false;
-        if (idle_shadow_on)
-            std::fprintf(stderr, "strata serve: idle GPU shadows: live ownership v2\n");
-        if (idle_shadow_requested && !idle_shadow_on)
-            std::fprintf(stderr, "strata serve: idle GPU shadows not active: requires the single-GPU resident serve path\n");
         for (;;) {
             if (batch_on() || (piped && pipe_inflight())) {
                 if (!try_next_line(line)) {
@@ -10955,24 +10932,6 @@ int main(int argc, char **argv) try {
             } else if (!next_line(line)) {
                 break;
             }
-            if (idle_shadow_on && line != "QUIT" && src.idle_gpu_shadow_bytes()) {
-                const auto restore_at = Clock::now();
-                const size_t bytes = src.idle_gpu_shadow_bytes();
-                std::string shadow_error;
-                if (!src.restore_idle_gpu_shadows(xcache, host_res, shadow_error)) {
-                    std::printf("ERR %s\n", shadow_error.c_str());
-                    std::fflush(stdout);
-                    return 1;   // no command may observe partially restored bytes
-                }
-                std::fprintf(stderr, "strata serve: idle GPU shadows: restored %.1f MiB from VRAM in %.1f ms\n",
-                             (double) bytes / (1 << 20),
-                             std::chrono::duration<double, std::milli>(Clock::now() - restore_at).count());
-            }
-            // Generation refills every prompt loan before decoding. Other commands
-            // can rebuild prefill scratch, so the next lease refreshes their VRAM
-            // shadows from the valid RAM bytes rather than trusting slot metadata.
-            if (idle_shadow_on)
-                idle_shadow_gpu_trusted = line.rfind("GEN ", 0) == 0 || line.rfind("GENI ", 0) == 0;
             // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
             // request's prompt and first token as a GEN 1, then continues it in that slot
             if (line.rfind("BSTOP ", 0) == 0) {
@@ -11253,11 +11212,6 @@ int main(int argc, char **argv) try {
                 std::printf("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
                 continue;
             }
-            // Exclude startup, idle and control-command I/O from request totals.
-            const auto request_io0 = strata::platform::proc_io_sample();
-            const auto request_expert_io0 = src.io_counters();
-            const uint64_t request_file_bytes0 = src.file_read_bytes();
-            const auto request_prompt_io0 = src.prompt_stream_stats();
             char* endp = nullptr;
             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
@@ -11356,14 +11310,6 @@ int main(int argc, char **argv) try {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
-            // Before allocating row tables or reading image payloads. The old check
-            // happened only after all image rows had already been copied into RAM.
-            if (n > o.max_context - 8 || max_new > o.max_context - n - 8) {
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n",
-                            (long long) n, (long long) max_new, (long long) o.max_context);
-                continue;
-            }
-            image_map.close();
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             if (o.max_context < 8 || n < 0 || max_new < 0 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
@@ -11387,30 +11333,18 @@ int main(int argc, char **argv) try {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
-                    const uint64_t max_image_rows = (uint64_t) std::count(ids.begin(), ids.end(), kImagePad);
-                    uint64_t image_rows = 0;
-                    if (use_image_mmap && image_map.open(emb_path, g.n_embd, max_image_rows, ve)) {
-                        for (const auto& im : image_map.images())
-                            imgs.push_back({im.n, im.nx, im.ny, imgs.size()});
-                    }
-                    std::FILE* f = use_image_mmap ? nullptr : std::fopen(emb_path.c_str(), "rb");
-                    if (!use_image_mmap && !f) ve = "cannot open " + emb_path;
+                    std::FILE* f = std::fopen(emb_path.c_str(), "rb");
+                    if (!f) ve = "cannot open " + emb_path;
                     while (f && ve.empty()) {
                         int32_t hdr[5];
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) { if (std::ferror(f)) ve = "cannot read embeddings file"; break; }
+                        if (got == 0) break;
                         if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
                             break;
                         }
-                        if ((uint64_t) hdr[1] > max_image_rows - image_rows ||
-                            (uint64_t) hdr[1] > (img_rows.max_size() - img_rows.size()) / (uint64_t) hdr[4]) {
-                            ve = "embeddings rows exceed the prompt's image tokens";
-                            break;
-                        }
-                        image_rows += (uint64_t) hdr[1];
                         const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
                         img_rows.resize(off + cnt);
                         if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
@@ -11423,14 +11357,13 @@ int main(int argc, char **argv) try {
                         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
                         if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
                         const Img& im = imgs[k++];
-                        const float* image_data = use_image_mmap ? image_map.images()[im.off].data : img_rows.data() + im.off;
                         {   // what the conversation cache compares: a picture is its grid and its embeddings
                             const int64_t grid[3] = {im.n, im.nx, im.ny};
                             uint64_t h = fnv1a(grid, sizeof grid);
                             if (req_img_keys.size() == imgs.size())   // #2228: the server's key for picture k
                                 h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
                             else
-                                h = fnv1a(image_data, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                                h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
@@ -11440,7 +11373,7 @@ int main(int argc, char **argv) try {
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = image_data + (size_t) j * (size_t) g.n_embd;
+                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
                         }
                         i += im.n;
                         p += std::max(im.nx, im.ny);

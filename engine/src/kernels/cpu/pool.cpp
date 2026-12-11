@@ -1562,7 +1562,6 @@ void ExpertPool::dep_task(int i) {
     }
     const int h = (int) f.n_embd;
     const int r0 = (int) ((int64_t) h * p / dep_k_dn_), r1 = (int) ((int64_t) h * (p + 1) / dep_k_dn_);
-    const NativeFmt* const nfmt = mjobs_[e].fmt != nullptr ? mjobs_[e].fmt : nfmt_;
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
 #if defined(STRATA_HAVE_Q4S)

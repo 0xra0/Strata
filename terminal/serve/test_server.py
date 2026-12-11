@@ -7018,17 +7018,6 @@ class VisionArgs(unittest.TestCase):
         self.assertEqual(self.args_for({"max_tokens": 1024, "min_tokens": 768})[-4:],
                          ["--max-tokens", "1024", "--min-tokens", "768"])
 
-    def test_cpu_workspace_release_is_opt_in(self):
-        self.assertNotIn("--release-workspace", self.args_for({"max_tokens": 300}))
-        args = self.args_for({"max_tokens": 300, "threads": 8, "release_workspace": True})
-        self.assertIn("--release-workspace", args)
-        self.assertEqual(args[args.index("--max-tokens") + 1], "300")
-        self.assertEqual(args[args.index("--threads") + 1], "8")
-
-
-class VisionCacheEviction(unittest.TestCase):
-    """#1072: the cache of encoded images keeps 64; a request's own images are never evicted for a later one."""
-
     def make(self, d):
         import serve.server as server
         v = server.Vision.__new__(server.Vision)

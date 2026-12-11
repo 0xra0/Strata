@@ -85,7 +85,7 @@ class VisionCacheLifetime(unittest.TestCase):
                                  ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v)
             number = 0
 
-            def combined(*args):
+            def combined(*args, **kwargs):
                 nonlocal number
                 number += 1
                 return root / f"req-{number}.sve"
