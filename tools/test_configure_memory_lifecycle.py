@@ -2,7 +2,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from tools.configure_memory_lifecycle import configure
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from configure_memory_lifecycle import configure
 
 
 class MemoryProfile(unittest.TestCase):

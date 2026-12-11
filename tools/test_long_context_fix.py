@@ -5,7 +5,11 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from tools.configure_long_context import configure
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from configure_long_context import configure
 
 MARKERS = 'idle GPU shadows: live ownership v2 RAM working set v1'
 

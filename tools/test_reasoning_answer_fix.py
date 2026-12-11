@@ -3,7 +3,11 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-from tools.enable_reasoning_answer_fix import enable
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from enable_reasoning_answer_fix import enable
 
 
 class EnableAnswerFix(unittest.TestCase):

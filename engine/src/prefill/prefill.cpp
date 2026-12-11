@@ -1240,6 +1240,9 @@ struct Stager {
     std::atomic<int> issued{0}, active{0};
     std::atomic<bool> failed{false};
     std::atomic<int> fail_layer{-1}, fail_expert{-1}, fail_cuda_err{0};
+    // Sticky across generations until an actual copy-stream fence succeeds: an
+    // event-wait failure leaves queued H2D unproven and must not be reused.
+    std::atomic<int> poison_cuda_err{0};
     uint32_t gen = 0;
     bool quit = false;
     std::mutex mu;
@@ -1477,6 +1480,34 @@ struct Stager {
         issued.notify_all();
 #endif
         while (active.load(std::memory_order_acquire) != 0) std::this_thread::yield();
+    }
+    // A failed event wait or fallback drain gives no proof that H2D is done.
+    // Sticky across generations until an actual copy-stream fence succeeds.
+    cudaError_t synchronize_for_recovery(cudaStream_t copy) {
+        const cudaError_t status = cudaStreamSynchronize(copy);
+        poison_cuda_err.store(status == cudaSuccess ? 0 : (int) status, std::memory_order_release);
+        return status;
+    }
+    cudaError_t synchronize_for_release(cudaStream_t copy) {
+        const cudaError_t status = synchronize_for_recovery(copy);
+        if (status != cudaSuccess) {
+            std::fprintf(stderr, "prefill: FATAL unquiesced DMA ring at copy-stream release fence (%s); terminating without releasing pending DMA storage\n",
+                         cudaGetErrorString(status));
+            std::fflush(stderr);
+            std::_Exit(EXIT_FAILURE);
+        }
+        return status;
+    }
+    // Request/layer RAII calls this only after its issuer has stopped.
+    void finish_with_failure_drain(cudaStream_t copy) {
+        finish();
+        if (poison_cuda_err.load(std::memory_order_acquire) != 0)
+            (void) synchronize_for_recovery(copy);
+    }
+    // Joining may discover a failure in a prefetched but unrouted trailing job.
+    bool finish_ok() {
+        finish();
+        return !failed.load(std::memory_order_acquire);
     }
 };
 
@@ -11441,6 +11472,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                          (long long) off_in_row, why.c_str());
         }
     }
+#endif   // STRATA_WITH_LOOP (the loop build has the layer-major walk in run_cyclic)
 #ifdef STRATA_WITH_LOOP
     if (cyc_ != nullptr && cyc_stage_ == 0 && !loop_bypass_) return run_cyclic(tokens, n, pos0, err);
 #endif

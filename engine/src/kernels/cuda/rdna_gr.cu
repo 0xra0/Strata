@@ -52,7 +52,7 @@ static_assert(N % UC == 0, "up covers N in UC columns");
 static_assert(8 * UC <= TH, "T * UC lanes fit a block, the threads read one token each up to 8");
 
 unsigned* g_gr_bar[64] = {};
-int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
+int g_gr_can_fuse[64][3] = {};   // [dev][mode: 0=Q8, 1=mixed, 2=Q4]: 0 unknown, 1 no, 2 yes
 int g_gr_off[64] = {};        // set by the verifier's check (fused_gr_check): the read disagreed, the default one runs
 
 struct RdnaGr {
@@ -447,8 +447,17 @@ __device__ __forceinline__ void up_body(const RdnaGr& m, const int bx) {
     const int c = rr / UC, dd = rr - c * UC, d = bx * UC + dd, i = c * N + d;
     uint4 w[LU];
     uint2 w8[LU];
+    uint32_t w4q[Q4 ? 10 : 1];
     float d8[LU];
-    if constexpr (Q8) {
+    if constexpr (Q4) {
+        const uint32_t* w1 = reinterpret_cast<const uint32_t*>(m.a[0].w_up) + (size_t) i * (LR / 8);
+        const float* su = m.a[0].s_up;
+#pragma unroll
+        for (int u = 0; u < 10; ++u) {
+            w4q[u] = ntload1(w1 + q + 4 * u);
+            d8[u] = su[(size_t) i * (LR / 32) + ((q + 4 * u) >> 2)];
+        }
+    } else if constexpr (Q8) {
         const int8_t* qu = reinterpret_cast<const int8_t*>(m.a[0].w_up);
         const float* su = m.a[0].s_up;
         const uint2* w2 = reinterpret_cast<const uint2*>(qu + (size_t) i * LR);
@@ -625,7 +634,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
         const bool fused_req = gr_fused_requested();
         constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 136 on q4_lite, 168 on Flash-Next
         if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
-            if (g_gr_can_fuse[dev] == 0) {
+            if (g_gr_can_fuse[dev][0] == 0) {
                 int cus = 0, per = 0;
                 cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
                 (void) hipOccupancyMaxActiveBlocksPerMultiprocessor(&per, rdna_gr_fused<8>, TH, 0);
@@ -635,9 +644,9 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
                 constexpr bool kWin = false;
 #endif
                 const PersistentGridPlan plan = compute_safe_persistent_grid(cus, per > 0 ? per : 1, kFusedBlocks, kWin);
-                g_gr_can_fuse[dev] = plan.can_fuse_fixed ? 2 : 1;
+                g_gr_can_fuse[dev][0] = plan.can_fuse_fixed ? 2 : 1;
             }
-            if (g_gr_can_fuse[dev] == 2) {
+            if (g_gr_can_fuse[dev][0] == 2) {
                 rdna_gr_fused<T><<<kFusedBlocks, TH, 0, st>>>(m);
                 return;
             }

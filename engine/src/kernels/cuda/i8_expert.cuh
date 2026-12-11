@@ -921,7 +921,8 @@ struct I8BSmem {
     static_assert(!(Small && Single), "independent geometry and buffering experiments");
     static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
-    static constexpr int SZ_W = 128 * I8B_LD, SZ_A = 128 * I8B_LD, SZ_R = 2 * 128 * 4, SZ_D = 2 * 128, SZ_S = i8_min_type(T) ? 2 * 128 : 0;
+    static constexpr int BW = Small ? 64 : 128, BM = (Small || Med) ? 64 : I8B_BM;
+    static constexpr int SZ_W = BW * I8B_LD, SZ_A = BM * I8B_LD, SZ_R = 2 * BW * 4, SZ_D = 2 * BM, SZ_S = i8_min_type(T) ? 2 * 128 : 0;
     static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_s = o_d + 2 * SZ_D, o_src = o_s + 2 * SZ_S,
                          total = (o_src + I8B_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
@@ -1406,6 +1407,16 @@ void i8_launch_variant(int tm, const I8Args& a, cudaStream_t s) {
     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);
     else if (tm == 3) i8_launch_tm<T, GU, 3>(a, s);
     else i8_launch_tm<T, GU, 4>(a, s);
+}
+
+template <int T, bool GU>
+void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if constexpr (i8_sign_type(T) || T == 20 || T == 23 || T == 42) {
+        if (a.rdna2) { i8_launch_variant<T, GU, true>(tm, a, s); return; }
+    }
+#endif
+    i8_launch_variant<T, GU, false>(tm, a, s);
 }
 
 int i8_env_int(const char* name, int dflt) {

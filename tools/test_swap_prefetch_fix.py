@@ -8,8 +8,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
-from tools.configure_swap_prefetch import configure
-from tools.check_translation_http import fetch, check
+import os
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from configure_swap_prefetch import configure
+from check_translation_http import fetch, check
 
 MARKERS = 'idle GPU shadows: live ownership v2 resident swap prefetch v1 STRATA_RESIDENT_SWAP_PREFETCH'
 
