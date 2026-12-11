@@ -27718,7 +27718,7 @@ int main(int argc, char** argv) {
                     swaps.push_back({c.u - gvicts[pick].u, c.layer, c.e, gvicts[pick].e, gvicts[pick].layer});
                     if ((int) swaps.size() >= o.adapt_swaps * 2) break;
 #else
-            struct Swap { float gain; int32_t layer, in, out; };
+            using Swap = strata::core::AdaptSwap;   // per layer: lout == layer
             std::vector<Swap> swaps;
             std::vector<std::pair<float, int32_t>> cand, vict;
             for (int64_t l = 0; l < g.n_layers; ++l) {
