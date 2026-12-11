@@ -1,0 +1,170 @@
+{
+  "text1": {
+    "wall_s": 0.86,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 27,
+      "prompt_ms": 405.3,
+      "prompt_per_token_ms": 15.011,
+      "prompt_per_second": 66.6,
+      "predicted_n": 14,
+      "predicted_ms": 386.1,
+      "predicted_per_token_ms": 27.579,
+      "predicted_per_second": 36.3,
+      "draft_n": 15,
+      "draft_n_accepted": 8
+    },
+    "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 14,
+      "total_tokens": 41,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 12
+      }
+    },
+    "content": "OK",
+    "tool_calls": null,
+    "finish": "stop"
+  },
+  "text2": {
+    "wall_s": 0.584,
+    "timings": {
+      "cache_n": 23,
+      "prompt_n": 4,
+      "prompt_ms": 49.9,
+      "prompt_per_token_ms": 12.475,
+      "prompt_per_second": 80.2,
+      "predicted_n": 20,
+      "predicted_ms": 502.3,
+      "predicted_per_token_ms": 25.115,
+      "predicted_per_second": 39.8,
+      "draft_n": 24,
+      "draft_n_accepted": 11
+    },
+    "usage": {
+      "prompt_tokens": 27,
+      "completion_tokens": 20,
+      "total_tokens": 47,
+      "prompt_tokens_details": {
+        "cached_tokens": 23
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 18
+      }
+    },
+    "content": "OK",
+    "tool_calls": null,
+    "finish": "stop"
+  },
+  "tool1": {
+    "wall_s": 2.403,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 180,
+      "prompt_ms": 1736.6,
+      "prompt_per_token_ms": 9.648,
+      "prompt_per_second": 103.7,
+      "predicted_n": 27,
+      "predicted_ms": 646.1,
+      "predicted_per_token_ms": 23.93,
+      "predicted_per_second": 41.8,
+      "draft_n": 27,
+      "draft_n_accepted": 16
+    },
+    "usage": {
+      "prompt_tokens": 180,
+      "completion_tokens": 27,
+      "total_tokens": 207,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 1
+      }
+    },
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_53d3aaa7d7b34c45882c49bc",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Paris\"}"
+        }
+      }
+    ],
+    "finish": "tool_calls"
+  },
+  "tool2": {
+    "wall_s": 0.846,
+    "timings": {
+      "cache_n": 176,
+      "prompt_n": 4,
+      "prompt_ms": 39.3,
+      "prompt_per_token_ms": 9.825,
+      "prompt_per_second": 101.8,
+      "predicted_n": 43,
+      "predicted_ms": 771.6,
+      "predicted_per_token_ms": 17.944,
+      "predicted_per_second": 55.7,
+      "draft_n": 42,
+      "draft_n_accepted": 28
+    },
+    "usage": {
+      "prompt_tokens": 180,
+      "completion_tokens": 43,
+      "total_tokens": 223,
+      "prompt_tokens_details": {
+        "cached_tokens": 176
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 17
+      }
+    },
+    "content": "",
+    "tool_calls": [
+      {
+        "id": "call_3afe503ba0424b0e834a8c64",
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "arguments": "{\"city\":\"Paris\"}"
+        }
+      }
+    ],
+    "finish": "tool_calls"
+  },
+  "image1": {
+    "wall_s": 5.108,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 232,
+      "prompt_ms": 1555.4,
+      "prompt_per_token_ms": 6.704,
+      "prompt_per_second": 149.2,
+      "predicted_n": 133,
+      "predicted_ms": 2367.6,
+      "predicted_per_token_ms": 17.802,
+      "predicted_per_second": 56.2,
+      "draft_n": 144,
+      "draft_n_accepted": 84
+    },
+    "usage": {
+      "prompt_tokens": 232,
+      "completion_tokens": 133,
+      "total_tokens": 365,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 108
+      }
+    },
+    "content": "A simple drawing of a red house with a brown roof on green grass, under a blue sky with a yellow sun.",
+    "tool_calls": null,
+    "finish": "stop"
+  }
+}

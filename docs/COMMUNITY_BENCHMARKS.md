@@ -20,6 +20,11 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-11: AMD Radeon RX 6800 16 GB (gfx1030), Ryzen 7 5700X, 46 GiB RAM, Linux ROCm 10.2.0](bench-results/2026-12-11-community-rx6800-qwen4-port-ab/README.md):
+  same-day API A/B of the rebased gfx1030 kernel-port PRs and tuning knobs on Qwen4-35B-A3B UD-IQ4_XS.
+  An 11K-token agent-doc soak measured warm tool decode 75.45 → 77.8 tok/s and follow-up 0.264 → 0.247 s;
+  `--prefill 8192` cut a cold read from 12,959 to 11,973 ms. Custom harness, not `strata bench run`;
+  no answer-quality comparison for the non-bitwise switches.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):

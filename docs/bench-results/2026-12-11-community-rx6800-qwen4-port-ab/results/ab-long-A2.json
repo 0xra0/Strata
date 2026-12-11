@@ -1,0 +1,194 @@
+[
+  {
+    "name": "ask_r1",
+    "wall": 14.942,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 9783,
+      "prompt_ms": 14806.8,
+      "prompt_per_token_ms": 1.514,
+      "prompt_per_second": 660.7,
+      "predicted_n": 2,
+      "predicted_ms": 90.7,
+      "predicted_per_token_ms": 45.35,
+      "predicted_per_second": 22.1,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 9783,
+      "completion_tokens": 2,
+      "total_tokens": 9785,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "length",
+    "tool": false,
+    "content": "The user",
+    "rep": 1
+  },
+  {
+    "name": "tool_r1",
+    "wall": 13.408,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 9936,
+      "prompt_ms": 12710.6,
+      "prompt_per_token_ms": 1.279,
+      "prompt_per_second": 781.7,
+      "predicted_n": 37,
+      "predicted_ms": 665.7,
+      "predicted_per_token_ms": 17.992,
+      "predicted_per_second": 55.6,
+      "draft_n": 38,
+      "draft_n_accepted": 23
+    },
+    "usage": {
+      "prompt_tokens": 9936,
+      "completion_tokens": 37,
+      "total_tokens": 9973,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "tool": true,
+    "content": "I'll check the current weather in Paris for you.",
+    "rep": 1
+  },
+  {
+    "name": "follow_r1",
+    "wall": 12.287,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 9794,
+      "prompt_ms": 12192.8,
+      "prompt_per_token_ms": 1.245,
+      "prompt_per_second": 803.3,
+      "predicted_n": 2,
+      "predicted_ms": 59.9,
+      "predicted_per_token_ms": 29.95,
+      "predicted_per_second": 33.4,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 9794,
+      "completion_tokens": 2,
+      "total_tokens": 9796,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "DONE",
+    "rep": 1
+  },
+  {
+    "name": "ask_r2",
+    "wall": 0.254,
+    "timings": {
+      "cache_n": 9778,
+      "prompt_n": 5,
+      "prompt_ms": 167.4,
+      "prompt_per_token_ms": 33.48,
+      "prompt_per_second": 29.9,
+      "predicted_n": 2,
+      "predicted_ms": 58.4,
+      "predicted_per_token_ms": 29.2,
+      "predicted_per_second": 34.2,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 9783,
+      "completion_tokens": 2,
+      "total_tokens": 9785,
+      "prompt_tokens_details": {
+        "cached_tokens": 9778
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "OK",
+    "rep": 2
+  },
+  {
+    "name": "tool_r2",
+    "wall": 0.723,
+    "timings": {
+      "cache_n": 9931,
+      "prompt_n": 5,
+      "prompt_ms": 123.1,
+      "prompt_per_token_ms": 24.62,
+      "prompt_per_second": 40.6,
+      "predicted_n": 37,
+      "predicted_ms": 577.4,
+      "predicted_per_token_ms": 15.605,
+      "predicted_per_second": 64.1,
+      "draft_n": 42,
+      "draft_n_accepted": 22
+    },
+    "usage": {
+      "prompt_tokens": 9936,
+      "completion_tokens": 37,
+      "total_tokens": 9973,
+      "prompt_tokens_details": {
+        "cached_tokens": 9931
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "tool": true,
+    "content": "I'll check the current weather in Paris for you.",
+    "rep": 2
+  },
+  {
+    "name": "follow_r2",
+    "wall": 0.207,
+    "timings": {
+      "cache_n": 9789,
+      "prompt_n": 5,
+      "prompt_ms": 128.3,
+      "prompt_per_token_ms": 25.66,
+      "prompt_per_second": 39.0,
+      "predicted_n": 2,
+      "predicted_ms": 55.1,
+      "predicted_per_token_ms": 27.55,
+      "predicted_per_second": 36.3,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 9794,
+      "completion_tokens": 2,
+      "total_tokens": 9796,
+      "prompt_tokens_details": {
+        "cached_tokens": 9789
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "DONE",
+    "rep": 2
+  }
+]

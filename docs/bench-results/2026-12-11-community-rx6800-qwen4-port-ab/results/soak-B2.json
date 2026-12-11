@@ -1,0 +1,511 @@
+[
+  {
+    "wall": 20.815,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 11300,
+      "prompt_ms": 17686.3,
+      "prompt_per_token_ms": 1.565,
+      "prompt_per_second": 638.9,
+      "predicted_n": 61,
+      "predicted_ms": 1307.7,
+      "predicted_per_token_ms": 21.438,
+      "predicted_per_second": 46.6,
+      "draft_n": 78,
+      "draft_n_accepted": 34
+    },
+    "usage": {
+      "prompt_tokens": 11300,
+      "completion_tokens": 61,
+      "total_tokens": 11361,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "I've already reviewed the contents of AGENTS.md, which was provided in the context. It covers the Strata project's structure, installation instructions, contribution guidelines, and technical details.\n\nIs there something specific you'd like to know about the project, or a task you'd like help with?",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "read_r1_task",
+    "rep": 1
+  },
+  {
+    "wall": 1.922,
+    "timings": {
+      "cache_n": 11360,
+      "prompt_n": 17,
+      "prompt_ms": 141.7,
+      "prompt_per_token_ms": 8.335,
+      "prompt_per_second": 120.0,
+      "predicted_n": 2,
+      "predicted_ms": 58.8,
+      "predicted_per_token_ms": 29.4,
+      "predicted_per_second": 34.0,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 11377,
+      "completion_tokens": 2,
+      "total_tokens": 11379,
+      "prompt_tokens_details": {
+        "cached_tokens": 11360
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "DONE",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "read_r1_follow",
+    "rep": 1
+  },
+  {
+    "wall": 13.919,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 11302,
+      "prompt_ms": 13419.1,
+      "prompt_per_token_ms": 1.187,
+      "prompt_per_second": 842.2,
+      "predicted_n": 29,
+      "predicted_ms": 475.5,
+      "predicted_per_token_ms": 16.397,
+      "predicted_per_second": 61.0,
+      "draft_n": 27,
+      "draft_n_accepted": 18
+    },
+    "usage": {
+      "prompt_tokens": 11302,
+      "completion_tokens": 29,
+      "total_tokens": 11331,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_195d352f8e6d41229d6b0329",
+          "type": "function",
+          "function": {
+            "name": "search_docs",
+            "arguments": "{\"query\":\"STRATA_ADAPT_FETCH\"}"
+          }
+        }
+      ]
+    },
+    "tool_names": [
+      "search_docs"
+    ],
+    "tool_args": [
+      "{\"query\":\"STRATA_ADAPT_FETCH\"}"
+    ],
+    "name": "search_r1_task",
+    "rep": 1
+  },
+  {
+    "wall": 0.363,
+    "timings": {
+      "cache_n": 11330,
+      "prompt_n": 37,
+      "prompt_ms": 286.5,
+      "prompt_per_token_ms": 7.743,
+      "prompt_per_second": 129.1,
+      "predicted_n": 2,
+      "predicted_ms": 54.1,
+      "predicted_per_token_ms": 27.05,
+      "predicted_per_second": 37.0,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 11367,
+      "completion_tokens": 2,
+      "total_tokens": 11369,
+      "prompt_tokens_details": {
+        "cached_tokens": 11330
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "DONE",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "search_r1_follow",
+    "rep": 1
+  },
+  {
+    "wall": 13.903,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 11302,
+      "prompt_ms": 13473.2,
+      "prompt_per_token_ms": 1.192,
+      "prompt_per_second": 838.9,
+      "predicted_n": 29,
+      "predicted_ms": 407.9,
+      "predicted_per_token_ms": 14.066,
+      "predicted_per_second": 71.1,
+      "draft_n": 30,
+      "draft_n_accepted": 18
+    },
+    "usage": {
+      "prompt_tokens": 11302,
+      "completion_tokens": 29,
+      "total_tokens": 11331,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_33a78754725043df8ede72ea",
+          "type": "function",
+          "function": {
+            "name": "read_doc",
+            "arguments": "{\"path\":\"docs/DETAILS.md\"}"
+          }
+        }
+      ]
+    },
+    "tool_names": [
+      "read_doc"
+    ],
+    "tool_args": [
+      "{\"path\":\"docs/DETAILS.md\"}"
+    ],
+    "name": "read2_r1_task",
+    "rep": 1
+  },
+  {
+    "wall": 0.34,
+    "timings": {
+      "cache_n": 11330,
+      "prompt_n": 36,
+      "prompt_ms": 258.7,
+      "prompt_per_token_ms": 7.186,
+      "prompt_per_second": 139.2,
+      "predicted_n": 2,
+      "predicted_ms": 53.4,
+      "predicted_per_token_ms": 26.7,
+      "predicted_per_second": 37.5,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 11366,
+      "completion_tokens": 2,
+      "total_tokens": 11368,
+      "prompt_tokens_details": {
+        "cached_tokens": 11330
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "DONE",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "read2_r1_follow",
+    "rep": 1
+  },
+  {
+    "wall": 0.591,
+    "timings": {
+      "cache_n": 11295,
+      "prompt_n": 5,
+      "prompt_ms": 219.5,
+      "prompt_per_token_ms": 43.9,
+      "prompt_per_second": 22.8,
+      "predicted_n": 27,
+      "predicted_ms": 348.2,
+      "predicted_per_token_ms": 12.896,
+      "predicted_per_second": 77.5,
+      "draft_n": 27,
+      "draft_n_accepted": 17
+    },
+    "usage": {
+      "prompt_tokens": 11300,
+      "completion_tokens": 27,
+      "total_tokens": 11327,
+      "prompt_tokens_details": {
+        "cached_tokens": 11295
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_ebd88c0b504b4f14bae09508",
+          "type": "function",
+          "function": {
+            "name": "read_doc",
+            "arguments": "{\"path\":\"AGENTS.md\"}"
+          }
+        }
+      ]
+    },
+    "tool_names": [
+      "read_doc"
+    ],
+    "tool_args": [
+      "{\"path\":\"AGENTS.md\"}"
+    ],
+    "name": "read_r2_task",
+    "rep": 2
+  },
+  {
+    "wall": 0.304,
+    "timings": {
+      "cache_n": 11326,
+      "prompt_n": 33,
+      "prompt_ms": 228.7,
+      "prompt_per_token_ms": 6.93,
+      "prompt_per_second": 144.3,
+      "predicted_n": 2,
+      "predicted_ms": 52.3,
+      "predicted_per_token_ms": 26.15,
+      "predicted_per_second": 38.2,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 11359,
+      "completion_tokens": 2,
+      "total_tokens": 11361,
+      "prompt_tokens_details": {
+        "cached_tokens": 11326
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "DONE",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "read_r2_follow",
+    "rep": 2
+  },
+  {
+    "wall": 0.637,
+    "timings": {
+      "cache_n": 11297,
+      "prompt_n": 5,
+      "prompt_ms": 233.7,
+      "prompt_per_token_ms": 46.74,
+      "prompt_per_second": 21.4,
+      "predicted_n": 29,
+      "predicted_ms": 383.0,
+      "predicted_per_token_ms": 13.207,
+      "predicted_per_second": 75.7,
+      "draft_n": 30,
+      "draft_n_accepted": 18
+    },
+    "usage": {
+      "prompt_tokens": 11302,
+      "completion_tokens": 29,
+      "total_tokens": 11331,
+      "prompt_tokens_details": {
+        "cached_tokens": 11297
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_ed6ea631bf2948a9b443b75f",
+          "type": "function",
+          "function": {
+            "name": "search_docs",
+            "arguments": "{\"query\":\"STRATA_ADAPT_FETCH\"}"
+          }
+        }
+      ]
+    },
+    "tool_names": [
+      "search_docs"
+    ],
+    "tool_args": [
+      "{\"query\":\"STRATA_ADAPT_FETCH\"}"
+    ],
+    "name": "search_r2_task",
+    "rep": 2
+  },
+  {
+    "wall": 0.247,
+    "timings": {
+      "cache_n": 11362,
+      "prompt_n": 5,
+      "prompt_ms": 172.5,
+      "prompt_per_token_ms": 34.5,
+      "prompt_per_second": 29.0,
+      "predicted_n": 2,
+      "predicted_ms": 52.3,
+      "predicted_per_token_ms": 26.15,
+      "predicted_per_second": 38.2,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 11367,
+      "completion_tokens": 2,
+      "total_tokens": 11369,
+      "prompt_tokens_details": {
+        "cached_tokens": 11362
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "DONE",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "search_r2_follow",
+    "rep": 2
+  },
+  {
+    "wall": 0.633,
+    "timings": {
+      "cache_n": 11297,
+      "prompt_n": 5,
+      "prompt_ms": 241.1,
+      "prompt_per_token_ms": 48.22,
+      "prompt_per_second": 20.7,
+      "predicted_n": 29,
+      "predicted_ms": 370.4,
+      "predicted_per_token_ms": 12.772,
+      "predicted_per_second": 78.3,
+      "draft_n": 30,
+      "draft_n_accepted": 18
+    },
+    "usage": {
+      "prompt_tokens": 11302,
+      "completion_tokens": 29,
+      "total_tokens": 11331,
+      "prompt_tokens_details": {
+        "cached_tokens": 11297
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "message": {
+      "role": "assistant",
+      "content": null,
+      "tool_calls": [
+        {
+          "id": "call_19d1239b7761417e8f66025b",
+          "type": "function",
+          "function": {
+            "name": "read_doc",
+            "arguments": "{\"path\":\"docs/DETAILS.md\"}"
+          }
+        }
+      ]
+    },
+    "tool_names": [
+      "read_doc"
+    ],
+    "tool_args": [
+      "{\"path\":\"docs/DETAILS.md\"}"
+    ],
+    "name": "read2_r2_task",
+    "rep": 2
+  },
+  {
+    "wall": 0.222,
+    "timings": {
+      "cache_n": 11361,
+      "prompt_n": 5,
+      "prompt_ms": 146.7,
+      "prompt_per_token_ms": 29.34,
+      "prompt_per_second": 34.1,
+      "predicted_n": 2,
+      "predicted_ms": 52.3,
+      "predicted_per_token_ms": 26.15,
+      "predicted_per_second": 38.2,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 11366,
+      "completion_tokens": 2,
+      "total_tokens": 11368,
+      "prompt_tokens_details": {
+        "cached_tokens": 11361
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "message": {
+      "role": "assistant",
+      "content": "DONE",
+      "tool_calls": []
+    },
+    "tool_names": [],
+    "tool_args": [],
+    "name": "read2_r2_follow",
+    "rep": 2
+  }
+]

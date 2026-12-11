@@ -1,0 +1,290 @@
+[
+  {
+    "name": "text_r1",
+    "wall": 0.537,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 28,
+      "prompt_ms": 406.0,
+      "prompt_per_token_ms": 14.5,
+      "prompt_per_second": 69.0,
+      "predicted_n": 2,
+      "predicted_ms": 112.7,
+      "predicted_per_token_ms": 56.35,
+      "predicted_per_second": 17.7,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 28,
+      "completion_tokens": 2,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "OK",
+    "rep": 1
+  },
+  {
+    "name": "tool_r1",
+    "wall": 3.183,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 181,
+      "prompt_ms": 2615.6,
+      "prompt_per_token_ms": 14.451,
+      "prompt_per_second": 69.2,
+      "predicted_n": 26,
+      "predicted_ms": 476.7,
+      "predicted_per_token_ms": 18.335,
+      "predicted_per_second": 54.5,
+      "draft_n": 27,
+      "draft_n_accepted": 15
+    },
+    "usage": {
+      "prompt_tokens": 181,
+      "completion_tokens": 26,
+      "total_tokens": 207,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "tool": true,
+    "content": "",
+    "rep": 1
+  },
+  {
+    "name": "image_r1",
+    "wall": 4.108,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 233,
+      "prompt_ms": 1479.4,
+      "prompt_per_token_ms": 6.349,
+      "prompt_per_second": 157.5,
+      "predicted_n": 39,
+      "predicted_ms": 754.2,
+      "predicted_per_token_ms": 19.338,
+      "predicted_per_second": 51.7,
+      "draft_n": 36,
+      "draft_n_accepted": 26
+    },
+    "usage": {
+      "prompt_tokens": 233,
+      "completion_tokens": 39,
+      "total_tokens": 272,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "A simple drawing of a red house with a brown roof and a yellow door, set against a blue sky with a yellow sun, green gra",
+    "rep": 1
+  },
+  {
+    "name": "text_r2",
+    "wall": 0.347,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 28,
+      "prompt_ms": 200.2,
+      "prompt_per_token_ms": 7.15,
+      "prompt_per_second": 139.9,
+      "predicted_n": 2,
+      "predicted_ms": 51.6,
+      "predicted_per_token_ms": 25.8,
+      "predicted_per_second": 38.8,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 28,
+      "completion_tokens": 2,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "OK",
+    "rep": 2
+  },
+  {
+    "name": "tool_r2",
+    "wall": 1.55,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 181,
+      "prompt_ms": 1202.2,
+      "prompt_per_token_ms": 6.642,
+      "prompt_per_second": 150.6,
+      "predicted_n": 26,
+      "predicted_ms": 329.5,
+      "predicted_per_token_ms": 12.673,
+      "predicted_per_second": 78.9,
+      "draft_n": 23,
+      "draft_n_accepted": 17
+    },
+    "usage": {
+      "prompt_tokens": 181,
+      "completion_tokens": 26,
+      "total_tokens": 207,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "tool": true,
+    "content": "",
+    "rep": 2
+  },
+  {
+    "name": "image_r2",
+    "wall": 2.058,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 233,
+      "prompt_ms": 1457.2,
+      "prompt_per_token_ms": 6.254,
+      "prompt_per_second": 159.9,
+      "predicted_n": 44,
+      "predicted_ms": 576.0,
+      "predicted_per_token_ms": 13.091,
+      "predicted_per_second": 76.4,
+      "draft_n": 39,
+      "draft_n_accepted": 30
+    },
+    "usage": {
+      "prompt_tokens": 233,
+      "completion_tokens": 44,
+      "total_tokens": 277,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "This image shows a simple, colorful drawing of a red house with a brown roof and a yellow door, set against a blue sky w",
+    "rep": 2
+  },
+  {
+    "name": "text_r3",
+    "wall": 0.255,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 28,
+      "prompt_ms": 178.6,
+      "prompt_per_token_ms": 6.379,
+      "prompt_per_second": 156.8,
+      "predicted_n": 2,
+      "predicted_ms": 50.4,
+      "predicted_per_token_ms": 25.2,
+      "predicted_per_second": 39.7,
+      "draft_n": 3,
+      "draft_n_accepted": 0
+    },
+    "usage": {
+      "prompt_tokens": 28,
+      "completion_tokens": 2,
+      "total_tokens": 30,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "OK",
+    "rep": 3
+  },
+  {
+    "name": "tool_r3",
+    "wall": 1.548,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 181,
+      "prompt_ms": 1192.6,
+      "prompt_per_token_ms": 6.589,
+      "prompt_per_second": 151.8,
+      "predicted_n": 26,
+      "predicted_ms": 305.8,
+      "predicted_per_token_ms": 11.762,
+      "predicted_per_second": 85.0,
+      "draft_n": 24,
+      "draft_n_accepted": 17
+    },
+    "usage": {
+      "prompt_tokens": 181,
+      "completion_tokens": 26,
+      "total_tokens": 207,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "tool_calls",
+    "tool": true,
+    "content": "",
+    "rep": 3
+  },
+  {
+    "name": "image_r3",
+    "wall": 1.934,
+    "timings": {
+      "cache_n": 0,
+      "prompt_n": 233,
+      "prompt_ms": 1461.2,
+      "prompt_per_token_ms": 6.271,
+      "prompt_per_second": 159.5,
+      "predicted_n": 39,
+      "predicted_ms": 443.9,
+      "predicted_per_token_ms": 11.382,
+      "predicted_per_second": 87.9,
+      "draft_n": 36,
+      "draft_n_accepted": 26
+    },
+    "usage": {
+      "prompt_tokens": 233,
+      "completion_tokens": 39,
+      "total_tokens": 272,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      },
+      "completion_tokens_details": {
+        "reasoning_tokens": 0
+      }
+    },
+    "finish": "stop",
+    "tool": false,
+    "content": "A simple drawing of a red house with a brown roof and a yellow door, set against a blue sky with a yellow sun, green gra",
+    "rep": 3
+  }
+]
