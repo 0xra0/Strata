@@ -27833,7 +27833,7 @@ int main(int argc, char** argv) {
             } else
             for (const Swap& s : swaps) {
 #if defined(STRATA_HAVE_Q4S)
-                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.out_layer * g.n_expert + s.out;
+                const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.lout * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
                 nib::guard_raw(s.layer, "the adaptive refill's copy in");
                 const size_t blob_n = (size_t) elay.blob_bytes(s.layer, s.in);
@@ -27863,7 +27863,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 host_res[out] = strata::core::kNotResident;   // evicted now: the CPU computes it meanwhile
-                srcp->prefetch(s.out_layer, s.out);   // a file-backed arena released its pages: read them back ahead
+                srcp->prefetch(s.lout, s.out);   // a file-backed arena released its pages: read them back ahead
 #else
                 const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
                 const int32_t slot = host_res[out];
@@ -27891,7 +27891,7 @@ int main(int argc, char** argv) {
             }
             if (drive.d.evict_sync && !swaps.empty()) {   // the evicted ones are misses now (see the pre-launch hook)
 #if defined(STRATA_HAVE_Q4S)
-                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.out_layer * g.n_expert + s.out));
+                for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.lout * g.n_expert + s.out));
 #else
                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
 #endif
